@@ -67,6 +67,7 @@ fn tatami_fill_respects_hole_and_angle() {
     generate_tatami(&mut p, &[outer, hole], &sp);
     let st = p.stats(650.0);
     assert!(st.stitch_count > 300, "expected tatami fill, got {}", st.stitch_count);
+    assert!(st.trim_count <= 8, "expected continuous serpentine tatami with few trims, got {}", st.trim_count);
 
     // Ensure no top-fill stitch point lands strictly inside the hole.
     let inside = p.stitches.iter().filter(|s| {

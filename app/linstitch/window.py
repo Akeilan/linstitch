@@ -11,10 +11,10 @@ from gi.repository import Gdk, GLib, Gtk
 
 from . import VERSION
 from .canvas import HoopCanvas
-from .core import CMD_COLOR_CHANGE, CMD_STITCH, PatternHandle, Thread
-from .digitize_ui import DigitizeDialog
+from .core import CMD_COLOR_CHANGE, CMD_STITCH, PatternHandle, StitchParams, Thread
+from .digitize_ui import DigitizeDialog, params_to_dict, rebuild_layer_pattern
 from .hoops import DEFAULT_HOOP_ID, HOOPS, hoop_by_id
-from .project import DesignLayer, load_project, save_project
+from .project import STITCH_TYPE_LABELS, STITCH_TYPES, DesignLayer, load_project, save_project
 
 EMBROIDERY_EXTS = ("*.dst", "*.pes", "*.pec", "*.jef", "*.exp", "*.vp3", "*.DST", "*.PES", "*.JEF", "*.EXP", "*.VP3")
 
@@ -83,6 +83,28 @@ entry, spinbutton entry {
 .fit-warn {
     color: #ff7b72;
     font-weight: bold;
+}
+menu {
+    background-color: #252a32;
+    border: 1px solid #414856;
+    color: #e6ebf2;
+    padding: 4px 0;
+}
+menuitem {
+    color: #e6ebf2;
+    padding: 5px 14px;
+}
+menuitem:hover {
+    background-color: #275852;
+    color: #ffffff;
+}
+menuitem:disabled {
+    color: #7c8594;
+}
+separator {
+    background-color: #3a414d;
+    min-height: 1px;
+    margin: 3px 6px;
 }
 """
 
@@ -242,6 +264,7 @@ class LinStitchWindow(Gtk.Window):
         self.layer_box = Gtk.ListBox()
         self.layer_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
         self.layer_box.connect("row-selected", self._on_layer_row_selected)
+        self.layer_box.connect("button-press-event", self._on_layer_box_button_press)
         sc_layers = Gtk.ScrolledWindow()
         sc_layers.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         sc_layers.set_min_content_height(150)
@@ -277,7 +300,11 @@ class LinStitchWindow(Gtk.Window):
         center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         mid.pack_start(center, True, True, 0)
 
-        self.canvas = HoopCanvas(self._on_canvas_transform, self._on_canvas_select)
+        self.canvas = HoopCanvas(
+            self._on_canvas_transform,
+            self._on_canvas_select,
+            self._on_canvas_context_menu,
+        )
         self.canvas.hoop = hoop_by_id(self.hoop_id)
         self.canvas.layers = self.layers
         center.pack_start(self.canvas, True, True, 0)
@@ -494,7 +521,18 @@ class LinStitchWindow(Gtk.Window):
             chk.connect("toggled", self._on_layer_vis, i)
             hb.pack_start(chk, False, False, 0)
             st = layer.pattern.stats()
-            lbl = Gtk.Label(label=f"{layer.name} ({st.stitch_count:,})", xalign=0)
+            tag = ""
+            if layer.source:
+                short = {
+                    "tatami": "Tatami",
+                    "satin": "Satin",
+                    "bean": "Bean",
+                    "running": "Run",
+                    "applique": "Appliqué",
+                }.get(str(layer.source.get("stitch_type", "")), "")
+                if short:
+                    tag = f" · {short}"
+            lbl = Gtk.Label(label=f"{layer.name}{tag} ({st.stitch_count:,})", xalign=0)
             lbl.set_ellipsize(3)
             hb.pack_start(lbl, True, True, 0)
             self.layer_box.add(hb)
@@ -714,11 +752,14 @@ class LinStitchWindow(Gtk.Window):
             return
         sx = self.spin_w.get_value() / st.width_mm
         sy = self.spin_h.get_value() / st.height_mm
+        cx = (st.min_x + st.max_x) / 2.0
+        cy = (st.min_y + st.max_y) / 2.0
         self._push_undo()
         recalc = self.chk_recalc.get_active()
         min_u = int(round(self.spin_min.get_value() * 10.0))
         max_u = int(round(self.spin_max.get_value() * 10.0))
         cur.pattern.scale(sx, sy, recalc=recalc, min_len=min_u, max_len=max_u)
+        cur.transform_source_scale(sx, sy, cx, cy)
         self._refresh_all()
         new_st = cur.pattern.stats()
         self._status(
@@ -730,8 +771,12 @@ class LinStitchWindow(Gtk.Window):
         cur = self._current()
         if not cur:
             return
+        st = cur.pattern.stats()
+        cx = (st.min_x + st.max_x) / 2.0
+        cy = (st.min_y + st.max_y) / 2.0
         self._push_undo()
         cur.pattern.rotate(deg)
+        cur.transform_source_rotate(deg, cx, cy)
         self._refresh_all()
         self._status(f"Rotated {deg:+.0f}°")
 
@@ -739,8 +784,12 @@ class LinStitchWindow(Gtk.Window):
         cur = self._current()
         if not cur:
             return
+        st = cur.pattern.stats()
+        cx = (st.min_x + st.max_x) / 2.0
+        cy = (st.min_y + st.max_y) / 2.0
         self._push_undo()
         cur.pattern.flip_h()
+        cur.transform_source_flip(True, False, cx, cy)
         self._refresh_all()
         self._status("Flipped horizontally")
 
@@ -748,8 +797,12 @@ class LinStitchWindow(Gtk.Window):
         cur = self._current()
         if not cur:
             return
+        st = cur.pattern.stats()
+        cx = (st.min_x + st.max_x) / 2.0
+        cy = (st.min_y + st.max_y) / 2.0
         self._push_undo()
         cur.pattern.flip_v()
+        cur.transform_source_flip(False, True, cx, cy)
         self._refresh_all()
         self._status("Flipped vertically")
 
@@ -757,8 +810,12 @@ class LinStitchWindow(Gtk.Window):
         cur = self._current()
         if not cur:
             return
+        st = cur.pattern.stats()
+        dx = -int(round((st.min_x + st.max_x) / 2.0))
+        dy = -int(round((st.min_y + st.max_y) / 2.0))
         self._push_undo()
         cur.pattern.center()
+        cur.transform_source_translate(dx, dy)
         self._refresh_all()
         self._status("Centered in hoop")
 
@@ -811,19 +868,144 @@ class LinStitchWindow(Gtk.Window):
                 max_y = max(max_y, s.max_y)
         if min_x > max_x:
             return
+        cx = (min_x + max_x) // 2
+        cy = (min_y + max_y) // 2
+        w = max_x - min_x
+        h = max_y - min_y
+        margin = 50
         self._push_undo()
         b = PatternHandle.basting_box(
-            width=max_x - min_x,
-            height=max_y - min_y,
-            cx=(min_x + max_x) // 2,
-            cy=(min_y + max_y) // 2,
-            margin=50,
+            width=w,
+            height=h,
+            cx=cx,
+            cy=cy,
+            margin=margin,
             stitch_len=45.0,
         )
-        self.layers.insert(0, DesignLayer(name="Basting Box", pattern=b, visible=True))
+        x0, y0 = float(cx - w // 2 - margin), float(cy - h // 2 - margin)
+        x1, y1 = float(cx + w // 2 + margin), float(cy + h // 2 + margin)
+        rect_src = {
+            "rings": [[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]],
+            "closed": True,
+            "stitch_type": "running",
+            "params": params_to_dict(StitchParams(stitch_len=45.0, lock_stitches=True)),
+            "add_outline": False,
+            "outline_mode": 0,
+        }
+        self.layers.insert(0, DesignLayer(name="Basting Box", pattern=b, visible=True, source=rect_src))
         self.selected_idx = 0
         self._refresh_all()
         self._status("Added 5 mm basting box underneath design")
+
+    def _on_layer_box_button_press(self, _widget, ev: Gdk.EventButton) -> bool:
+        if ev.button != 3:
+            return False
+        row = self.layer_box.get_row_at_y(int(ev.y))
+        if row is None:
+            return False
+        idx = row.get_index()
+        if 0 <= idx < len(self.layers):
+            self.selected_idx = idx
+            self.layer_box.select_row(row)
+            self._show_layer_menu(idx, ev)
+            return True
+        return False
+
+    def _on_canvas_context_menu(self, idx: int, ev: Gdk.EventButton) -> None:
+        self._show_layer_menu(idx, ev)
+
+    def _show_layer_menu(self, idx: int, ev: Gdk.EventButton) -> None:
+        if not (0 <= idx < len(self.layers)):
+            return
+        layer = self.layers[idx]
+        menu = Gtk.Menu()
+
+        hdr = Gtk.MenuItem(label=f"Stitch Type — {layer.name}")
+        hdr.set_sensitive(False)
+        menu.append(hdr)
+        menu.append(Gtk.SeparatorMenuItem())
+
+        if layer.source:
+            cur_type = str(layer.source.get("stitch_type", "tatami"))
+            is_closed = bool(layer.source.get("closed", True)) and any(
+                len(r) >= 3 for r in layer.source.get("rings", [])
+            )
+            group_root = None
+            for key, label in STITCH_TYPES:
+                item = Gtk.RadioMenuItem.new_with_label_from_widget(group_root, label)
+                if group_root is None:
+                    group_root = item
+                item.set_active(key == cur_type)
+                if key in ("tatami", "applique") and not is_closed:
+                    item.set_sensitive(False)
+                else:
+                    item.connect(
+                        "toggled",
+                        lambda w, i=idx, k=key, ct=cur_type: (
+                            self._set_layer_stitch_type(i, k) if (w.get_active() and k != ct) else None
+                        ),
+                    )
+                menu.append(item)
+
+            if cur_type == "tatami":
+                menu.append(Gtk.SeparatorMenuItem())
+                chk_out = Gtk.CheckMenuItem(label="Satin Outline Around Fill")
+                chk_out.set_active(bool(layer.source.get("add_outline", False)))
+                chk_out.connect(
+                    "toggled",
+                    lambda w, i=idx: self._toggle_layer_outline(i, w.get_active()),
+                )
+                menu.append(chk_out)
+        else:
+            note = Gtk.MenuItem(label="No vector source (imported / stitched object)")
+            note.set_sensitive(False)
+            menu.append(note)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        dup_item = Gtk.MenuItem(label="Duplicate Object")
+        dup_item.connect("activate", lambda *_, i=idx: (setattr(self, "selected_idx", i), self._dup_layer()))
+        menu.append(dup_item)
+
+        del_item = Gtk.MenuItem(label="Delete Object")
+        del_item.connect("activate", lambda *_, i=idx: (setattr(self, "selected_idx", i), self._del_layer()))
+        menu.append(del_item)
+
+        menu.show_all()
+        self._context_menu = menu
+        menu.popup_at_pointer(ev)
+
+    def _set_layer_stitch_type(self, idx: int, stitch_type: str) -> None:
+        if not (0 <= idx < len(self.layers)):
+            return
+        layer = self.layers[idx]
+        if not layer.source or layer.source.get("stitch_type") == stitch_type:
+            return
+        try:
+            self._push_undo()
+            rebuild_layer_pattern(layer, stitch_type)
+            self.selected_idx = idx
+            self.canvas.sim_limit = None
+            self._refresh_all()
+            label = STITCH_TYPE_LABELS.get(stitch_type, stitch_type)
+            st = layer.pattern.stats()
+            self._status(f"{layer.name} → {label} ({st.stitch_count:,} stitches)")
+        except Exception as e:
+            self._error("Stitch type change failed", str(e))
+
+    def _toggle_layer_outline(self, idx: int, enabled: bool) -> None:
+        if not (0 <= idx < len(self.layers)):
+            return
+        layer = self.layers[idx]
+        if not layer.source:
+            return
+        try:
+            self._push_undo()
+            rebuild_layer_pattern(layer, str(layer.source.get("stitch_type", "tatami")), add_outline=enabled)
+            self.selected_idx = idx
+            self._refresh_all()
+            self._status(f"{layer.name}: satin outline {'ON' if enabled else 'OFF'}")
+        except Exception as e:
+            self._error("Outline update failed", str(e))
 
     def _open_digitize(self) -> None:
         dlg = DigitizeDialog(self)

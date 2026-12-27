@@ -161,6 +161,106 @@ class DigitizeDialog(Gtk.Dialog):
         return layers
 
 
+_MODE_TO_TYPE = {0: "running", 1: "bean", 2: "satin"}
+_TYPE_TO_MODE = {"running": 0, "bean": 1, "satin": 2}
+
+
+def params_to_dict(params: StitchParams) -> dict:
+    return {
+        "stitch_len": float(params.stitch_len),
+        "row_spacing": float(params.row_spacing),
+        "angle_deg": float(params.angle_deg),
+        "stagger": float(params.stagger),
+        "satin_width": float(params.satin_width),
+        "satin_density": float(params.satin_density),
+        "pull_comp": float(params.pull_comp),
+        "underlay": bool(params.underlay),
+        "lock_stitches": bool(params.lock_stitches),
+    }
+
+
+def params_from_dict(d: dict) -> StitchParams:
+    base = StitchParams()
+    return StitchParams(
+        stitch_len=float(d.get("stitch_len", base.stitch_len)),
+        row_spacing=float(d.get("row_spacing", base.row_spacing)),
+        angle_deg=float(d.get("angle_deg", base.angle_deg)),
+        stagger=float(d.get("stagger", base.stagger)),
+        satin_width=float(d.get("satin_width", base.satin_width)),
+        satin_density=float(d.get("satin_density", base.satin_density)),
+        pull_comp=float(d.get("pull_comp", base.pull_comp)),
+        underlay=bool(d.get("underlay", base.underlay)),
+        lock_stitches=bool(d.get("lock_stitches", base.lock_stitches)),
+    )
+
+
+def build_pattern_from_source(
+    name: str,
+    thread: Thread,
+    source: dict,
+) -> PatternHandle:
+    """Generates stitches for a layer's stored vector `source` dict."""
+    rings = [[(float(p[0]), float(p[1])) for p in ring] for ring in source.get("rings", [])]
+    closed = bool(source.get("closed", True))
+    st_type = str(source.get("stitch_type", "tatami"))
+    params = params_from_dict(source.get("params", {}))
+    add_outline = bool(source.get("add_outline", False))
+    outline_mode = int(source.get("outline_mode", 2))
+
+    pat = PatternHandle.new(name)
+    if st_type == "applique":
+        valid_outer = [r for r in rings if len(r) >= 3]
+        if valid_outer:
+            pat.gen_applique(valid_outer[0], (thread.r, thread.g, thread.b), params)
+        # Preserve thread name/brand across the 3 applique stops
+        cur_threads = pat.threads()
+        for i in range(len(cur_threads)):
+            pat.set_thread(
+                i,
+                Thread(
+                    thread.r, thread.g, thread.b,
+                    name=thread.name or name,
+                    brand=thread.brand or "Digitized",
+                    code=thread.code or f"AP{i+1}",
+                ),
+            )
+    elif st_type == "tatami":
+        pat.set_thread(0, thread)
+        pat.gen_tatami(rings, params)
+        if add_outline:
+            for ring in rings:
+                if len(ring) >= 3:
+                    pat.gen_stroke(ring, closed=True, mode=outline_mode, params=params)
+    else:
+        mode = _TYPE_TO_MODE.get(st_type, 2)
+        pat.set_thread(0, thread)
+        for ring in rings:
+            if len(ring) >= 2:
+                pat.gen_stroke(ring, closed=closed, mode=mode, params=params)
+    return pat
+
+
+def rebuild_layer_pattern(layer: DesignLayer, stitch_type: str, add_outline: Optional[bool] = None) -> None:
+    """Switches a digitized layer's stitch type losslessly while preserving thread color & transform."""
+    if not layer.source:
+        raise ValueError("This layer has no editable vector source.")
+    rings = layer.source.get("rings", [])
+    if stitch_type in ("tatami", "applique") and not (
+        bool(layer.source.get("closed", True)) and any(len(r) >= 3 for r in rings)
+    ):
+        raise ValueError("Tatami fill and appliqué require a closed shape.")
+
+    threads = layer.pattern.threads()
+    primary = threads[0] if threads else Thread(26, 148, 128, name=layer.name, brand="Digitized", code="DG01")
+    layer.source["stitch_type"] = stitch_type
+    if add_outline is not None:
+        layer.source["add_outline"] = bool(add_outline)
+    new_pat = build_pattern_from_source(layer.name, primary, layer.source)
+    if new_pat.stats().stitch_count == 0:
+        raise ValueError(f"Could not generate {stitch_type} stitches for this shape.")
+    layer.pattern = new_pat
+
+
 def regions_to_layers(
     regions: List[DigitizeRegion],
     params: StitchParams,
@@ -170,19 +270,18 @@ def regions_to_layers(
     """Converts traced/parsed regions into LinStitch `DesignLayer` objects using Rust core."""
     layers: List[DesignLayer] = []
     for idx, reg in enumerate(regions):
-        pat = PatternHandle.new(reg.name)
         r, g, b = reg.rgb
-        pat.set_thread(0, Thread(r, g, b, name=reg.name, brand="Digitized", code=f"DG{idx+1:02d}"))
-        if reg.filled:
-            pat.gen_tatami(reg.rings, params)
-            if add_outline:
-                for ring in reg.rings:
-                    if len(ring) >= 3:
-                        pat.gen_stroke(ring, closed=True, mode=stroke_mode, params=params)
-        else:
-            for ring in reg.rings:
-                if len(ring) >= 2:
-                    pat.gen_stroke(ring, closed=reg.closed, mode=stroke_mode, params=params)
+        thread = Thread(r, g, b, name=reg.name, brand="Digitized", code=f"DG{idx+1:02d}")
+        st_type = "tatami" if reg.filled else _MODE_TO_TYPE.get(int(stroke_mode), "satin")
+        source = {
+            "rings": [[[float(p[0]), float(p[1])] for p in ring] for ring in reg.rings],
+            "closed": bool(reg.closed),
+            "stitch_type": st_type,
+            "params": params_to_dict(params),
+            "add_outline": bool(add_outline) if reg.filled else False,
+            "outline_mode": int(stroke_mode),
+        }
+        pat = build_pattern_from_source(reg.name, thread, source)
         if pat.stats().stitch_count > 0:
-            layers.append(DesignLayer(name=reg.name, pattern=pat, visible=True))
+            layers.append(DesignLayer(name=reg.name, pattern=pat, visible=True, source=source))
     return layers

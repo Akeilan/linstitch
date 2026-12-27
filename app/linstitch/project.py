@@ -1,11 +1,22 @@
 """Native `.linstitch` JSON project serialization (lossless layers, threads, hoop)."""
 
+import copy
 import json
+import math
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .core import PatternHandle, Thread
 from .hoops import DEFAULT_HOOP_ID
+
+STITCH_TYPES: List[Tuple[str, str]] = [
+    ("tatami", "Tatami Fill"),
+    ("satin", "Satin Border"),
+    ("bean", "Triple Bean"),
+    ("running", "Running Stitch"),
+    ("applique", "Appliqué (3-step)"),
+]
+STITCH_TYPE_LABELS: Dict[str, str] = dict(STITCH_TYPES)
 
 
 @dataclass
@@ -13,9 +24,64 @@ class DesignLayer:
     name: str
     pattern: PatternHandle
     visible: bool = True
+    source: Optional[Dict[str, Any]] = None  # Editable vector geometry + stitch params
 
     def clone(self) -> "DesignLayer":
-        return DesignLayer(name=self.name, pattern=self.pattern.clone(), visible=self.visible)
+        return DesignLayer(
+            name=self.name,
+            pattern=self.pattern.clone(),
+            visible=self.visible,
+            source=copy.deepcopy(self.source) if self.source is not None else None,
+        )
+
+    def transform_source_translate(self, dx_u: float, dy_u: float) -> None:
+        if not self.source or (dx_u == 0 and dy_u == 0):
+            return
+        self.source["rings"] = [
+            [[p[0] + dx_u, p[1] + dy_u] for p in ring]
+            for ring in self.source.get("rings", [])
+        ]
+
+    def transform_source_scale(self, sx: float, sy: float, cx: float, cy: float) -> None:
+        if not self.source:
+            return
+        self.source["rings"] = [
+            [[cx + (p[0] - cx) * sx, cy + (p[1] - cy) * sy] for p in ring]
+            for ring in self.source.get("rings", [])
+        ]
+
+    def transform_source_rotate(self, deg: float, cx: float, cy: float) -> None:
+        if not self.source or abs(deg) < 1e-6:
+            return
+        rad = math.radians(deg)
+        co, si = math.cos(rad), math.sin(rad)
+        self.source["rings"] = [
+            [
+                [cx + (p[0] - cx) * co - (p[1] - cy) * si, cy + (p[0] - cx) * si + (p[1] - cy) * co]
+                for p in ring
+            ]
+            for ring in self.source.get("rings", [])
+        ]
+        params = self.source.get("params")
+        if isinstance(params, dict):
+            params["angle_deg"] = (float(params.get("angle_deg", 0.0)) + deg) % 180.0
+
+    def transform_source_flip(self, horiz: bool, vert: bool, cx: float, cy: float) -> None:
+        if not self.source:
+            return
+        self.source["rings"] = [
+            [
+                [
+                    (2.0 * cx - p[0]) if horiz else p[0],
+                    (2.0 * cy - p[1]) if vert else p[1],
+                ]
+                for p in ring
+            ]
+            for ring in self.source.get("rings", [])
+        ]
+        params = self.source.get("params")
+        if isinstance(params, dict) and (horiz ^ vert):
+            params["angle_deg"] = (-float(params.get("angle_deg", 0.0))) % 180.0
 
 
 def save_project(path: str, hoop_id: str, layers: List[DesignLayer]) -> None:
@@ -35,6 +101,7 @@ def save_project(path: str, hoop_id: str, layers: List[DesignLayer]) -> None:
                     for t in layer.pattern.threads()
                 ],
                 "stitches": [[x, y, c] for (x, y, c) in layer.pattern.stitches()],
+                **({"source": layer.source} if layer.source is not None else {}),
             }
             for layer in layers
         ],
@@ -67,5 +134,13 @@ def load_project(path: str) -> Tuple[str, List[DesignLayer]]:
         pat.set_threads(threads)
         pts = [(int(s[0]), int(s[1]), int(s[2])) for s in entry.get("stitches", []) if len(s) == 3]
         pat.set_stitches(pts)
-        layers.append(DesignLayer(name=name, pattern=pat, visible=bool(entry.get("visible", True))))
+        src = entry.get("source")
+        layers.append(
+            DesignLayer(
+                name=name,
+                pattern=pat,
+                visible=bool(entry.get("visible", True)),
+                source=src if isinstance(src, dict) else None,
+            )
+        )
     return hoop_id, layers

@@ -15,7 +15,12 @@ from .project import DesignLayer
 
 
 class HoopCanvas(Gtk.DrawingArea):
-    def __init__(self, on_transform: Callable[[str], None], on_select: Callable[[int], None]):
+    def __init__(
+        self,
+        on_transform: Callable[[str], None],
+        on_select: Callable[[int], None],
+        on_context_menu: Optional[Callable[[int, Gdk.EventButton], None]] = None,
+    ):
         super().__init__()
         self.set_can_focus(True)
         self.add_events(
@@ -26,6 +31,7 @@ class HoopCanvas(Gtk.DrawingArea):
         )
         self.on_transform = on_transform
         self.on_select = on_select
+        self.on_context_menu = on_context_menu
 
         self.hoop: Optional[Hoop] = None
         self.layers: List[DesignLayer] = []
@@ -117,7 +123,20 @@ class HoopCanvas(Gtk.DrawingArea):
         self.grab_focus()
         self._drag_start_px = (ev.x, ev.y)
         self._drag_moved = False
-        if ev.button in (2, 3):
+        if ev.button == 3:
+            wx, wy = self._to_world_mm(ev.x, ev.y)
+            hit = self._hit_layer(wx, wy)
+            if hit >= 0 and self.on_context_menu is not None:
+                if hit != self.selected_idx:
+                    self.selected_idx = hit
+                    self.on_select(hit)
+                self.queue_draw()
+                self.on_context_menu(hit, ev)
+                return True
+            self._drag_mode = "pan"
+            self._drag_last_mm = (ev.x, ev.y)
+            return True
+        if ev.button == 2:
             self._drag_mode = "pan"
             self._drag_last_mm = (ev.x, ev.y)
             return True
@@ -157,6 +176,7 @@ class HoopCanvas(Gtk.DrawingArea):
                     self.on_transform("begin_drag")
                     self._drag_moved = True
                 self.layers[self.selected_idx].pattern.translate(dx_u, dy_u)
+                self.layers[self.selected_idx].transform_source_translate(dx_u, dy_u)
                 self._drag_last_mm = (
                     self._drag_last_mm[0] + dx_u / 10.0,
                     self._drag_last_mm[1] + dy_u / 10.0,

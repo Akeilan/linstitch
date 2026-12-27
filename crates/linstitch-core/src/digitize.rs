@@ -241,8 +241,11 @@ fn rotate_pt(p: Point, cos_a: f64, sin_a: f64) -> Point {
 
 /// Checks whether a short step between adjacent scanline rows stays inside the
 /// even-odd filled region (prevents travel stitches from cutting across narrow holes).
-fn travel_stays_inside(rings: &[Vec<Point>], a: Point, b: Point) -> bool {
-    let mid = Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+/// Short edge steps nudge inward past `pull_comp * 0.5`; longer horizontal hops test
+/// the exact midpoint so narrow holes always trigger a jump+trim.
+fn travel_stays_inside(rings: &[Vec<Point>], a: Point, b: Point, inward_dx: f64, rstep: f64) -> bool {
+    let dx = if (a.x - b.x).abs() > rstep * 3.0 { 0.0 } else { inward_dx };
+    let mid = Point::new((a.x + b.x) * 0.5 + dx, (a.y + b.y) * 0.5);
     let mut inside = false;
     for ring in rings {
         let n = ring.len();
@@ -371,11 +374,12 @@ fn emit_tatami_pass(
                     }
                     let d0 = dist(cp, Point::new(x0, ry));
                     let d1 = dist(cp, Point::new(x1, ry));
-                    if d0 < best_d && travel_stays_inside(&rotated, cp, Point::new(x0, ry)) {
+                    let nudge = (pull_comp * 0.5).max(0.0) + 0.5;
+                    if d0 < best_d && travel_stays_inside(&rotated, cp, Point::new(x0, ry), nudge, rstep) {
                         best_d = d0;
                         pick = Some((r, si, false));
                     }
-                    if d1 < best_d && travel_stays_inside(&rotated, cp, Point::new(x1, ry)) {
+                    if d1 < best_d && travel_stays_inside(&rotated, cp, Point::new(x1, ry), -nudge, rstep) {
                         best_d = d1;
                         pick = Some((r, si, true));
                     }
