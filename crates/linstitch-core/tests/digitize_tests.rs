@@ -242,3 +242,46 @@ fn satin_fill_bisector_miters_letter_e_and_l() {
     let sl = pl.stats(650.0);
     assert_eq!(sl.trim_count, 2, "expected L to split into 2 bisector-mitered segments, got {}", sl.trim_count);
 }
+
+#[test]
+fn tatami_balances_short_end_stitches() {
+    // 45° rotated rectangle creates every possible fractional row-end phase.
+    let mut p = Pattern::new("tatami_ends");
+    let rect_shape = rect(-180.0, -140.0, 180.0, 140.0);
+    let sp = StitchParams {
+        angle_deg: 35.0,
+        row_spacing: 4.5,
+        stitch_len: 28.0, // 2.8 mm target -> min_end = 1.18 mm, max_stretch = 3.5 mm
+        stagger: 0.33,
+        pull_comp: 0.0,
+        underlay: false,
+        lock_stitches: false,
+        ..Default::default()
+    };
+    generate_tatami(&mut p, &[rect_shape], &sp);
+
+    let mut short_hits = 0usize;
+    let mut max_seg = 0.0f64;
+    let mut prev: Option<(i32, i32)> = None;
+    for s in &p.stitches {
+        if s.command() == StitchCmd::Stitch {
+            if let Some((px, py)) = prev {
+                let d = (((s.x - px) as f64).powi(2) + ((s.y - py) as f64).powi(2)).sqrt();
+                // Ignore tiny row-to-row travel transitions (~4.5..7.8 units) and very tip spans.
+                if d > 8.5 {
+                    if d < 10.0 {
+                        short_hits += 1;
+                    }
+                    if d > max_seg {
+                        max_seg = d;
+                    }
+                }
+            }
+            prev = Some((s.x, s.y));
+        } else {
+            prev = None;
+        }
+    }
+    assert_eq!(short_hits, 0, "found {} short (< 1.0 mm) tatami stitches!", short_hits);
+    assert!(max_seg <= 36.5, "expected max balanced tatami stitch <= 3.65 mm, got {:.2} mm", max_seg / 10.0);
+}

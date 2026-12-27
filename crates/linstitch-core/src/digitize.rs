@@ -299,6 +299,38 @@ fn scanline_spans(rings: &[Vec<Point>], y_scan: f64) -> Vec<(f64, f64)> {
     spans
 }
 
+fn balance_tatami_ends(xs: &mut Vec<f64>, slen: f64) {
+    let min_end = (slen * 0.42).max(10.0); // >= 1.0 mm (or 42% of target stitch length)
+    let max_stretch = slen * 1.25;         // <= 125% target (~3.5 mm for 2.8 mm default)
+
+    // Balance START edge stub without disturbing the rest of the row's brick stagger.
+    if xs.len() >= 3 {
+        let d_start = xs[1] - xs[0];
+        if d_start < min_end {
+            let comb = xs[2] - xs[0];
+            if comb <= max_stretch {
+                xs.remove(1);
+            } else {
+                xs[1] = 0.5 * (xs[0] + xs[2]);
+            }
+        }
+    }
+
+    // Balance END edge stub symmetrically.
+    if xs.len() >= 3 {
+        let m = xs.len();
+        let d_end = xs[m - 1] - xs[m - 2];
+        if d_end < min_end {
+            let comb = xs[m - 1] - xs[m - 3];
+            if comb <= max_stretch {
+                xs.remove(m - 2);
+            } else {
+                xs[m - 2] = 0.5 * (xs[m - 3] + xs[m - 1]);
+            }
+        }
+    }
+}
+
 fn emit_tatami_pass(
     pat: &mut Pattern,
     rings_orig: &[Vec<Point>],
@@ -438,14 +470,18 @@ fn emit_tatami_pass(
         } else {
             let first_grid = ((x0 - phase) / slen).floor() * slen + phase + slen;
             let mut gx = first_grid;
-            while gx < x1 - 3.0 {
-                if gx > x0 + 3.0 {
+            while gx < x1 {
+                if gx > x0 {
                     xs.push(gx);
                 }
                 gx += slen;
             }
+            xs.push(x1);
+            balance_tatami_ends(&mut xs, slen);
         }
-        xs.push(x1);
+        if auto_split_max.is_some() {
+            xs.push(x1);
+        }
         if rev {
             xs.reverse();
         }
