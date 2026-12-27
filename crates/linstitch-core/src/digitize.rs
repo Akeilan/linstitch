@@ -308,6 +308,7 @@ fn emit_tatami_pass(
     stagger: f64,
     pull_comp: f64,
     lock_stitches: bool,
+    auto_split_max: Option<f64>,
 ) {
     let rad = angle_deg.to_radians();
     let (sin_neg, cos_neg) = (-rad).sin_cos();
@@ -414,16 +415,35 @@ fn emit_tatami_pass(
         let (x0, x1) = rows[r].1[si];
         let phase = ((r as f64) * stagger).fract() * slen;
 
-        // Build interior stitch X positions with brick stagger
+        // Build interior stitch X positions:
+        // - Satin fill (`auto_split_max = Some(max_w)`): pure wall-to-wall endpoints, splitting
+        //   only when a span exceeds `max_w` (e.g. 9.0 mm) to prevent snagging loops.
+        // - Tatami fill (`auto_split_max = None`): evenly spaced brick-staggered rows.
         let mut xs = Vec::new();
         xs.push(x0);
-        let first_grid = ((x0 - phase) / slen).floor() * slen + phase + slen;
-        let mut gx = first_grid;
-        while gx < x1 - 3.0 {
-            if gx > x0 + 3.0 {
-                xs.push(gx);
+        let span_w = x1 - x0;
+        if let Some(max_w) = auto_split_max {
+            if span_w > max_w {
+                let segs = (span_w / max_w).ceil() as usize;
+                let step = span_w / segs as f64;
+                // Alternating tiny shift prevents a visible crease along the split line.
+                let shift = if r % 2 == 0 { -0.14 * step } else { 0.14 * step };
+                for k in 1..segs {
+                    let gx = x0 + step * k as f64 + shift;
+                    if gx > x0 + 3.0 && gx < x1 - 3.0 {
+                        xs.push(gx);
+                    }
+                }
             }
-            gx += slen;
+        } else {
+            let first_grid = ((x0 - phase) / slen).floor() * slen + phase + slen;
+            let mut gx = first_grid;
+            while gx < x1 - 3.0 {
+                if gx > x0 + 3.0 {
+                    xs.push(gx);
+                }
+                gx += slen;
+            }
         }
         xs.push(x1);
         if rev {
@@ -495,6 +515,7 @@ pub fn generate_tatami(
             0.0,
             0.0,
             false,
+            None,
         );
     }
     emit_tatami_pass(
@@ -506,6 +527,45 @@ pub fn generate_tatami(
         params.stagger,
         params.pull_comp,
         params.lock_stitches,
+        None,
+    );
+}
+
+/// Generates a glossy wall-to-wall satin fill for an outer ring plus optional hole rings.
+/// Spans up to `9.0 mm` sew cleanly side-to-side with zero mid-row needle drops; wider spans
+/// auto-split with alternating offset so long threads do not snag.
+pub fn generate_satin_fill(
+    pat: &mut Pattern,
+    rings: &[Vec<Point>],
+    params: &StitchParams,
+) {
+    if rings.is_empty() {
+        return;
+    }
+    let density = params.satin_density.max(2.0);
+    if params.underlay {
+        emit_tatami_pass(
+            pat,
+            rings,
+            params.angle_deg + 90.0,
+            (density * 4.5).max(18.0),
+            (params.stitch_len * 1.4).max(32.0),
+            0.0,
+            0.0,
+            false,
+            None,
+        );
+    }
+    emit_tatami_pass(
+        pat,
+        rings,
+        params.angle_deg,
+        density,
+        params.stitch_len,
+        0.0,
+        params.pull_comp,
+        params.lock_stitches,
+        Some(90.0), // 9.0 mm auto-split threshold
     );
 }
 

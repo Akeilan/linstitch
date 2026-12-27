@@ -525,6 +525,7 @@ class LinStitchWindow(Gtk.Window):
             if layer.source:
                 short = {
                     "tatami": "Tatami",
+                    "satin_fill": "Satin Fill",
                     "satin": "Satin",
                     "bean": "Bean",
                     "running": "Run",
@@ -936,7 +937,7 @@ class LinStitchWindow(Gtk.Window):
                 if group_root is None:
                     group_root = item
                 item.set_active(key == cur_type)
-                if key in ("tatami", "applique") and not is_closed:
+                if key in ("tatami", "satin_fill", "applique") and not is_closed:
                     item.set_sensitive(False)
                 else:
                     item.connect(
@@ -947,7 +948,7 @@ class LinStitchWindow(Gtk.Window):
                     )
                 menu.append(item)
 
-            if cur_type == "tatami":
+            if cur_type in ("tatami", "satin_fill"):
                 menu.append(Gtk.SeparatorMenuItem())
                 chk_out = Gtk.CheckMenuItem(label="Satin Outline Around Fill")
                 chk_out.set_active(bool(layer.source.get("add_outline", False)))

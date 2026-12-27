@@ -224,9 +224,12 @@ def build_pattern_from_source(
                     code=thread.code or f"AP{i+1}",
                 ),
             )
-    elif st_type == "tatami":
+    elif st_type in ("tatami", "satin_fill"):
         pat.set_thread(0, thread)
-        pat.gen_tatami(rings, params)
+        if st_type == "satin_fill":
+            pat.gen_satin_fill(rings, params)
+        else:
+            pat.gen_tatami(rings, params)
         if add_outline:
             for ring in rings:
                 if len(ring) >= 3:
@@ -245,10 +248,10 @@ def rebuild_layer_pattern(layer: DesignLayer, stitch_type: str, add_outline: Opt
     if not layer.source:
         raise ValueError("This layer has no editable vector source.")
     rings = layer.source.get("rings", [])
-    if stitch_type in ("tatami", "applique") and not (
+    if stitch_type in ("tatami", "satin_fill", "applique") and not (
         bool(layer.source.get("closed", True)) and any(len(r) >= 3 for r in rings)
     ):
-        raise ValueError("Tatami fill and appliqué require a closed shape.")
+        raise ValueError("Fills and appliqué require a closed shape.")
 
     threads = layer.pattern.threads()
     primary = threads[0] if threads else Thread(26, 148, 128, name=layer.name, brand="Digitized", code="DG01")

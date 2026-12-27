@@ -1,6 +1,6 @@
 use linstitch_core::digitize::{
     basting_box, generate_applique, generate_bean, generate_running, generate_satin,
-    generate_tatami, Point, StitchParams,
+    generate_satin_fill, generate_tatami, Point, StitchParams,
 };
 use linstitch_core::pattern::{Pattern, StitchCmd, Thread};
 
@@ -125,4 +125,48 @@ fn tatami_does_not_jump_across_narrow_hole() {
         }
     }
     assert_eq!(crossings, 0, "found {} stitch segments crossing narrow hole!", crossings);
+}
+
+#[test]
+fn satin_fill_spans_wall_to_wall_and_autosplits_wide() {
+    let narrow = rect(-30.0, -100.0, 30.0, 100.0); // 6 mm wide x 20 mm tall
+    let sp = StitchParams {
+        angle_deg: 0.0,
+        satin_density: 5.0,
+        stitch_len: 20.0,
+        pull_comp: 0.0,
+        underlay: false,
+        lock_stitches: false,
+        ..Default::default()
+    };
+    let mut satin = Pattern::new("satin_col");
+    generate_satin_fill(&mut satin, &[narrow.clone()], &sp);
+    let mut tatami = Pattern::new("tatami_col");
+    generate_tatami(&mut tatami, &[narrow], &StitchParams { row_spacing: 5.0, ..sp });
+
+    let s_cnt = satin.stats(650.0).stitch_count;
+    let t_cnt = tatami.stats(650.0).stitch_count;
+    assert!(s_cnt < t_cnt, "expected wall-to-wall satin ({}) to use fewer stitches than tatami ({})", s_cnt, t_cnt);
+    assert!(satin.stats(650.0).trim_count <= 2, "expected continuous satin column");
+
+    // Wide 20 mm block must auto-split so no segment exceeds 9.5 mm (95 units).
+    let wide = rect(-100.0, -50.0, 100.0, 50.0);
+    let mut pw = Pattern::new("satin_wide");
+    generate_satin_fill(&mut pw, &[wide], &sp);
+    let mut max_seg = 0.0f64;
+    let mut prev: Option<(i32, i32)> = None;
+    for st in &pw.stitches {
+        if st.command() == StitchCmd::Stitch {
+            if let Some((px, py)) = prev {
+                let d = (((st.x - px) as f64).powi(2) + ((st.y - py) as f64).powi(2)).sqrt();
+                if d > max_seg {
+                    max_seg = d;
+                }
+            }
+            prev = Some((st.x, st.y));
+        } else {
+            prev = None;
+        }
+    }
+    assert!(max_seg <= 95.0, "expected auto-split <= 9.5 mm, got {:.1} mm", max_seg / 10.0);
 }

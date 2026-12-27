@@ -185,6 +185,7 @@ def _load_lib() -> ctypes.CDLL:
     szp = ctypes.POINTER(sz)
     lib.ls_gen_stroke.argtypes = [vp, f64p, f64p, sz, ctypes.c_int, ctypes.c_int, _CStitchParams]
     lib.ls_gen_tatami.argtypes = [vp, f64p, f64p, szp, sz, _CStitchParams]
+    lib.ls_gen_satin_fill.argtypes = [vp, f64p, f64p, szp, sz, _CStitchParams]
     lib.ls_gen_applique.argtypes = [vp, f64p, f64p, sz, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, _CStitchParams]
     lib.ls_gen_basting_box.argtypes = [ctypes.c_int32, ctypes.c_double, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
     lib.ls_gen_basting_box.restype = vp
@@ -381,6 +382,23 @@ class PatternHandle:
         ys = (ctypes.c_double * len(flat_y))(*flat_y)
         rl = (ctypes.c_size_t * len(lens))(*lens)
         lib().ls_gen_tatami(self._ptr, xs, ys, rl, len(lens), sp)
+
+    def gen_satin_fill(
+        self,
+        rings: List[List[Tuple[float, float]]],
+        params: Optional[StitchParams] = None,
+    ) -> None:
+        valid = [r for r in rings if len(r) >= 3]
+        if not valid:
+            return
+        sp = (params or StitchParams()).to_c()
+        flat_x = [p[0] for r in valid for p in r]
+        flat_y = [p[1] for r in valid for p in r]
+        lens = [len(r) for r in valid]
+        xs = (ctypes.c_double * len(flat_x))(*flat_x)
+        ys = (ctypes.c_double * len(flat_y))(*flat_y)
+        rl = (ctypes.c_size_t * len(lens))(*lens)
+        lib().ls_gen_satin_fill(self._ptr, xs, ys, rl, len(lens), sp)
 
     def gen_applique(
         self,
