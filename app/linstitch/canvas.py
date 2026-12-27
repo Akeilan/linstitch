@@ -33,6 +33,7 @@ class HoopCanvas(Gtk.DrawingArea):
         self.show_3d: bool = True
         self.show_jumps: bool = True
         self.show_grid: bool = True
+        self.show_dots: bool = True
         self.sim_limit: Optional[int] = None  # None = draw all stitches
 
         # View transform: pixels per mm, pan offset in mm
@@ -291,46 +292,64 @@ class HoopCanvas(Gtk.DrawingArea):
             cur_rgb = threads[0].rgb_float if threads else (0.14, 0.45, 0.70)
             prev_xy: Optional[Tuple[float, float]] = None
             stitch_segs: List[Tuple[float, float, float, float]] = []
+            stitch_pts: List[Tuple[float, float]] = []
 
-            def flush_segs(segs: List[Tuple[float, float, float, float]], rgb: Tuple[float, float, float]) -> None:
-                if not segs:
+            def flush_segs(
+                segs: List[Tuple[float, float, float, float]],
+                dots: List[Tuple[float, float]],
+                rgb: Tuple[float, float, float],
+            ) -> None:
+                if not segs and not dots:
                     return
                 r, g, b = rgb
-                if self.show_3d and self.px_per_mm >= 1.2:
-                    # Drop shadow
-                    cr.set_source_rgba(0.05, 0.05, 0.07, 0.28)
-                    cr.set_line_width(thread_w + 0.9)
-                    for x0, y0, x1, y1 in segs:
-                        cr.move_to(x0 + 0.5, y0 + 0.8)
-                        cr.line_to(x1 + 0.5, y1 + 0.8)
-                    cr.stroke()
-                    # Base twisted thread body
-                    cr.set_source_rgb(r * 0.88, g * 0.88, b * 0.88)
-                    cr.set_line_width(thread_w)
-                    for x0, y0, x1, y1 in segs:
-                        cr.move_to(x0, y0)
-                        cr.line_to(x1, y1)
-                    cr.stroke()
-                    # Specular highlight sheen
-                    cr.set_source_rgba(
-                        min(1.0, r * 0.65 + 0.42),
-                        min(1.0, g * 0.65 + 0.42),
-                        min(1.0, b * 0.65 + 0.42),
-                        0.48,
-                    )
-                    cr.set_line_width(max(0.45, thread_w * 0.34))
-                    for x0, y0, x1, y1 in segs:
-                        cr.move_to(x0, y0)
-                        cr.line_to(x1, y1)
-                    cr.stroke()
-                else:
-                    cr.set_source_rgb(r, g, b)
-                    cr.set_line_width(max(0.8, thread_w * 0.72))
-                    for x0, y0, x1, y1 in segs:
-                        cr.move_to(x0, y0)
-                        cr.line_to(x1, y1)
-                    cr.stroke()
+                if segs:
+                    if self.show_3d and self.px_per_mm >= 1.2:
+                        # Drop shadow
+                        cr.set_source_rgba(0.05, 0.05, 0.07, 0.28)
+                        cr.set_line_width(thread_w + 0.9)
+                        for x0, y0, x1, y1 in segs:
+                            cr.move_to(x0 + 0.5, y0 + 0.8)
+                            cr.line_to(x1 + 0.5, y1 + 0.8)
+                        cr.stroke()
+                        # Base twisted thread body
+                        cr.set_source_rgb(r * 0.88, g * 0.88, b * 0.88)
+                        cr.set_line_width(thread_w)
+                        for x0, y0, x1, y1 in segs:
+                            cr.move_to(x0, y0)
+                            cr.line_to(x1, y1)
+                        cr.stroke()
+                        # Specular highlight sheen
+                        cr.set_source_rgba(
+                            min(1.0, r * 0.65 + 0.42),
+                            min(1.0, g * 0.65 + 0.42),
+                            min(1.0, b * 0.65 + 0.42),
+                            0.48,
+                        )
+                        cr.set_line_width(max(0.45, thread_w * 0.34))
+                        for x0, y0, x1, y1 in segs:
+                            cr.move_to(x0, y0)
+                            cr.line_to(x1, y1)
+                        cr.stroke()
+                    else:
+                        cr.set_source_rgb(r, g, b)
+                        cr.set_line_width(max(0.8, thread_w * 0.72))
+                        for x0, y0, x1, y1 in segs:
+                            cr.move_to(x0, y0)
+                            cr.line_to(x1, y1)
+                        cr.stroke()
+                if self.show_dots and dots and self.px_per_mm >= 1.3:
+                    luma = 0.299 * r + 0.587 * g + 0.114 * b
+                    if luma < 0.42:
+                        cr.set_source_rgba(1.0, 1.0, 1.0, 0.88)
+                    else:
+                        cr.set_source_rgba(0.0, 0.0, 0.0, 0.74)
+                    dr = max(0.85, min(2.0, thread_w * 0.44))
+                    for dx, dy in dots:
+                        cr.new_sub_path()
+                        cr.arc(dx, dy, dr, 0, 2 * math.pi)
+                    cr.fill()
                 segs.clear()
+                dots.clear()
 
             for x, y, cmd in pts:
                 sx, sy = self._to_screen(x / 10.0, y / 10.0, w, h)
@@ -341,11 +360,12 @@ class HoopCanvas(Gtk.DrawingArea):
                         remaining -= 1
                     if prev_xy is not None:
                         stitch_segs.append((prev_xy[0], prev_xy[1], sx, sy))
+                    stitch_pts.append((sx, sy))
                     prev_xy = (sx, sy)
                     needle_pos = (sx, sy)
                 elif cmd == CMD_JUMP:
                     if self.show_jumps and prev_xy is not None:
-                        flush_segs(stitch_segs, cur_rgb)
+                        flush_segs(stitch_segs, stitch_pts, cur_rgb)
                         cr.save()
                         cr.set_source_rgba(0.35, 0.35, 0.38, 0.42)
                         cr.set_line_width(0.8)
@@ -357,19 +377,19 @@ class HoopCanvas(Gtk.DrawingArea):
                     prev_xy = (sx, sy)
                 elif cmd == CMD_TRIM:
                     if self.show_jumps and prev_xy is not None:
-                        flush_segs(stitch_segs, cur_rgb)
+                        flush_segs(stitch_segs, stitch_pts, cur_rgb)
                         cr.set_source_rgba(0.85, 0.35, 0.25, 0.65)
                         cr.set_line_width(1.1)
                         cr.arc(sx, sy, 2.5, 0, 2 * math.pi)
                         cr.stroke()
                     prev_xy = None
                 elif cmd == CMD_COLOR_CHANGE:
-                    flush_segs(stitch_segs, cur_rgb)
+                    flush_segs(stitch_segs, stitch_pts, cur_rgb)
                     color_idx += 1
                     if color_idx < len(threads):
                         cur_rgb = threads[color_idx].rgb_float
                     prev_xy = None
-            flush_segs(stitch_segs, cur_rgb)
+            flush_segs(stitch_segs, stitch_pts, cur_rgb)
 
         # Selected layer bounding box
         if 0 <= self.selected_idx < len(self.layers) and self.layers[self.selected_idx].visible:

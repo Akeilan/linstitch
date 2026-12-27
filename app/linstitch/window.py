@@ -205,6 +205,12 @@ class LinStitchWindow(Gtk.Window):
         self.toggle_3d.connect("toggled", self._on_view_toggled)
         tb.pack_end(self.toggle_3d, False, False, 0)
 
+        self.toggle_dots = Gtk.ToggleButton(label="Dots")
+        self.toggle_dots.set_active(True)
+        self.toggle_dots.set_tooltip_text("Show needle-puncture dots (black on light, white on dark threads)")
+        self.toggle_dots.connect("toggled", self._on_view_toggled)
+        tb.pack_end(self.toggle_dots, False, False, 0)
+
         self.toggle_jumps = Gtk.ToggleButton(label="Jumps")
         self.toggle_jumps.set_active(True)
         self.toggle_jumps.set_tooltip_text("Show jump stitches and trims")
@@ -617,6 +623,7 @@ class LinStitchWindow(Gtk.Window):
 
     def _on_view_toggled(self, _btn) -> None:
         self.canvas.show_3d = self.toggle_3d.get_active()
+        self.canvas.show_dots = self.toggle_dots.get_active()
         self.canvas.show_jumps = self.toggle_jumps.get_active()
         self.canvas.show_grid = self.toggle_grid.get_active()
         self.canvas.queue_draw()
