@@ -285,6 +285,32 @@ def trace_image(
     unique_ids, counts = np.unique(idx_map[idx_map >= 0], return_counts=True)
     order = sorted(zip(unique_ids.tolist(), counts.tolist()), key=lambda t: t[1], reverse=True)
 
+    # Collapse thin anti-aliased fringe clusters into their nearby dominant color
+    # (preserves small contrasting details like the dot on an `i`!).
+    if len(order) > 1:
+        def _pal_rgb(cid: int) -> Tuple[int, int, int]:
+            return (
+                int(pal_flat[cid * 3]) if cid * 3 + 2 < len(pal_flat) else 128,
+                int(pal_flat[cid * 3 + 1]) if cid * 3 + 2 < len(pal_flat) else 128,
+                int(pal_flat[cid * 3 + 2]) if cid * 3 + 2 < len(pal_flat) else 128,
+            )
+
+        dominant: List[Tuple[int, int, Tuple[int, int, int]]] = []
+        for cid, cnt in order:
+            rgb_c = _pal_rgb(cid)
+            merged_to: Optional[int] = None
+            for d_cid, d_cnt, d_rgb in dominant:
+                max_diff = max(abs(rgb_c[k] - d_rgb[k]) for k in range(3))
+                if max_diff <= 34 and cnt < d_cnt * 0.25:
+                    merged_to = d_cid
+                    break
+            if merged_to is not None:
+                idx_map[idx_map == cid] = merged_to
+            else:
+                dominant.append((cid, cnt, rgb_c))
+        unique_ids, counts = np.unique(idx_map[idx_map >= 0], return_counts=True)
+        order = sorted(zip(unique_ids.tolist(), counts.tolist()), key=lambda t: t[1], reverse=True)
+
     regions: List[DigitizeRegion] = []
     for cid, px_count in order:
         if px_count < min_area_px:

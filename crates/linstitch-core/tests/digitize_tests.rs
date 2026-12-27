@@ -170,3 +170,38 @@ fn satin_fill_spans_wall_to_wall_and_autosplits_wide() {
     }
     assert!(max_seg <= 95.0, "expected auto-split <= 9.5 mm, got {:.1} mm", max_seg / 10.0);
 }
+
+#[test]
+fn satin_fill_on_ring_is_one_continuous_loop() {
+    let n = 48;
+    let ring = |r: f64| -> Vec<Point> {
+        (0..n)
+            .map(|k| {
+                let a = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+                Point::new(r * a.cos(), r * a.sin())
+            })
+            .collect()
+    };
+    let mut p = Pattern::new("letter_o");
+    generate_satin_fill(
+        &mut p,
+        &[ring(120.0), ring(60.0)],
+        &StitchParams {
+            satin_density: 4.2,
+            pull_comp: 0.0,
+            underlay: true,
+            lock_stitches: true,
+            ..Default::default()
+        },
+    );
+    let st = p.stats(650.0);
+    assert_eq!(st.trim_count, 1, "expected 1 continuous loop for ring O, got {} trims", st.trim_count);
+    assert!(st.stitch_count > 180, "expected dense satin ring, got {}", st.stitch_count);
+    // Ensure zero stitch points land inside the hole (r < 55 units = 5.5 mm).
+    let hole_hits = p
+        .stitches
+        .iter()
+        .filter(|s| s.command() == StitchCmd::Stitch && ((s.x as f64).hypot(s.y as f64)) < 55.0)
+        .count();
+    assert_eq!(hole_hits, 0, "found {} stitches inside O hole!", hole_hits);
+}

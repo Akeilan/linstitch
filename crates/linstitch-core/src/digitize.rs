@@ -532,14 +532,21 @@ pub fn generate_tatami(
 }
 
 /// Generates a glossy wall-to-wall satin fill for an outer ring plus optional hole rings.
-/// Spans up to `9.0 mm` sew cleanly side-to-side with zero mid-row needle drops; wider spans
-/// auto-split with alternating offset so long threads do not snag.
+///
+/// For narrow, curved, and branching shapes (like letters `y`, `O`, `S`, `L`, rings, and
+/// petals), traces the medial axis and casts **perpendicular shortest-span** satin stitches
+/// with alternating **short stitches** on outside curves and corners so the outer arc stays
+/// dense without crowding the inside. Falls back to auto-split scanline satin fill for wide
+/// solid blobs with no column axis.
 pub fn generate_satin_fill(
     pat: &mut Pattern,
     rings: &[Vec<Point>],
     params: &StitchParams,
 ) {
     if rings.is_empty() {
+        return;
+    }
+    if crate::satin_col::try_generate_medial_satin_fill(pat, rings, params) {
         return;
     }
     let density = params.satin_density.max(2.0);
