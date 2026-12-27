@@ -100,18 +100,39 @@ def _simplify_closed(loop: List[Pt], eps: float) -> List[Pt]:
     return out if len(out) >= 3 else loop
 
 
-def _chaikin_closed(pts: List[Pt], passes: int = 1) -> List[Pt]:
+def _chaikin_closed(pts: List[Pt], passes: int = 1, sharp_deg: float = 142.0) -> List[Pt]:
+    """Corner-preserving Chaikin smoothing: keeps crisp vertices (letters, boxes) sharp
+    while smoothing gradual curves (ovals, circles, swooshes)."""
     cur = pts
+    cos_thresh = math.cos(math.radians(sharp_deg))
     for _ in range(passes):
         if len(cur) < 3:
             break
-        nxt: List[Pt] = []
         n = len(cur)
+        is_sharp = [False] * n
+        for i in range(n):
+            p_prev = cur[(i - 1) % n]
+            p_cur = cur[i]
+            p_next = cur[(i + 1) % n]
+            v1x, v1y = p_prev[0] - p_cur[0], p_prev[1] - p_cur[1]
+            v2x, v2y = p_next[0] - p_cur[0], p_next[1] - p_cur[1]
+            l1 = math.hypot(v1x, v1y)
+            l2 = math.hypot(v2x, v2y)
+            if l1 > 1e-4 and l2 > 1e-4:
+                # Interior angle < sharp_deg means cos(angle) > cos(sharp_deg).
+                cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                if cos_a > cos_thresh:
+                    is_sharp[i] = True
+        nxt: List[Pt] = []
         for i in range(n):
             p0 = cur[i]
             p1 = cur[(i + 1) % n]
-            nxt.append((0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]))
-            nxt.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
+            if is_sharp[i]:
+                nxt.append(p0)
+            else:
+                nxt.append((0.75 * p0[0] + 0.25 * p1[0], 0.75 * p0[1] + 0.25 * p1[1]))
+            if not is_sharp[(i + 1) % n]:
+                nxt.append((0.25 * p0[0] + 0.75 * p1[0], 0.25 * p0[1] + 0.75 * p1[1]))
         cur = nxt
     return cur
 
@@ -349,9 +370,9 @@ def trace_image(
         for lp in raw_loops:
             if abs(_poly_area(lp)) < max(4.0, float(min_area_px) * 0.5):
                 continue
-            s = _simplify_closed(lp, eps=0.85)
-            s = _chaikin_closed(s, passes=1)
-            s = _simplify_closed(s, eps=0.45)
+            s = _simplify_closed(lp, eps=0.72)
+            s = _chaikin_closed(s, passes=1, sharp_deg=142.0)
+            s = _simplify_closed(s, eps=0.40)
             if len(s) >= 3:
                 simp_loops.append(s)
         for grp in _group_outer_and_holes(simp_loops):
