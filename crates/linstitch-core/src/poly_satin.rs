@@ -319,14 +319,15 @@ struct SubBar {
     internal_edges: Vec<bool>,
 }
 
-/// Recursively decomposes a simple positive-area polygon at its concave vertices into crisp
-/// convex (or near-convex) bars/quads using:
-/// 1) **Collinear edge-extension cuts** (cleanly separates `E`'s bars from its vertical spine!).
-/// 2) **Reflex-to-reflex cuts** (cleanly separates `Y`'s neck / `H`/`T`/`I` bars!).
-/// 3) **Corner-miter cuts** (clean 45° picture-frame seam on `L`, `V`, brackets!).
+/// Recursively decomposes a simple positive-area polygon using **pure bisector-miter
+/// segmentation** at every concave (reflex) vertex:
+/// - Shoots the interior angle bisector from each reflex corner to the opposite wall.
+/// - Snaps hits near existing outer corners (clean picture-frame miter on `L`, `E` top/bottom!).
+/// - Prefers reflex-to-reflex cuts when the bisector nearly aligns with another reflex corner.
+/// - Falls back to shortest edge extension only if the bisector ray fails.
 fn decompose_at_reflex(poly: &[Point], internal_in: &[bool], depth: usize, out: &mut Vec<SubBar>) {
     let n = poly.len();
-    if n < 4 || depth > 14 {
+    if n < 4 || depth > 16 {
         out.push(SubBar { poly: poly.to_vec(), internal_edges: internal_in.to_vec() });
         return;
     }
@@ -338,92 +339,101 @@ fn decompose_at_reflex(poly: &[Point], internal_in: &[bool], depth: usize, out: 
 
     let perim = poly_perim(poly).max(1.0);
     let mut best: Option<CutCandidate> = None;
-
     let mut consider = |cand: CutCandidate| {
         if best.as_ref().map(|b| cand.score < b.score).unwrap_or(true) {
             best = Some(cand);
         }
     };
 
-    // **Single reflex vertex** (classic `L`, `V`, `7`!): prefer a clean **miter cut** to the
-    // nearest opposite outer vertex along the interior angle bisector!
-    let single_reflex = reflex.len() == 1;
-
+    // Collect **pure bisector hits** for all reflex vertices first so two consecutive
+    // reflex corners aiming near the same wall point (like `E`'s middle chevron!) snap
+    // cleanly to ONE shared vertex instead of creating a tiny sliver wedge!
+    let mut bis_hits: Vec<(usize, f64, usize, Option<usize>, Point)> = Vec::new();
     for &rv in &reflex {
         let p = poly[rv];
         let prev_v = poly[(rv + n - 1) % n];
         let next_v = poly[(rv + 1) % n];
         let skip = adj_edges(n, rv);
-
-        // 1) **Extension cuts** along incoming edge `(prev_v -> p)` and outgoing `(next_v -> p)`.
         let d_in = normalize(sub(p, prev_v));
         let d_out = normalize(sub(p, next_v));
-        for &dir in &[d_in, d_out] {
-            if let Some((t, ei, hp)) = ray_hit_poly(poly, p, dir, &skip) {
-                // Snap to vertex if hit is very close to an endpoint of `ei`.
-                let ea = poly[ei];
-                let eb = poly[(ei + 1) % n];
-                let snap_v = if dist(hp, ea) < 4.5 {
-                    Some(ei)
-                } else if dist(hp, eb) < 4.5 {
-                    Some((ei + 1) % n)
-                } else {
-                    None
-                };
-                let target_pt = snap_v.map(|v| poly[v]).unwrap_or(hp);
-                if !is_valid_internal_cut(poly, p, target_pt, &skip) {
-                    continue;
+        let bis = normalize(add(d_in, d_out));
+        if dot(bis, bis) < 0.1 {
+            continue;
+        }
+        if let Some((t, ei, hp)) = ray_hit_poly(poly, p, bis, &skip) {
+            let ea = poly[ei];
+            let eb = poly[(ei + 1) % n];
+            let snap_v = if dist(hp, ea) < 7.0 {
+                Some(ei)
+            } else if dist(hp, eb) < 7.0 {
+                Some((ei + 1) % n)
+            } else {
+                None
+            };
+            let target_pt = snap_v.map(|v| poly[v]).unwrap_or(hp);
+            if is_valid_internal_cut(poly, p, target_pt, &skip) {
+                bis_hits.push((rv, t, ei, snap_v, target_pt));
+            }
+        }
+    }
+
+    // Snap pairs of bisector hits landing on the same outer edge within 14 units (1.4 mm)
+    // to their exact midpoint (creates the crisp shared point on `E`'s left spine!).
+    for i in 0..bis_hits.len() {
+        if bis_hits[i].3.is_some() {
+            continue;
+        }
+        for j in (i + 1)..bis_hits.len() {
+            if bis_hits[j].3.is_some() || bis_hits[i].2 != bis_hits[j].2 {
+                continue;
+            }
+            if dist(bis_hits[i].4, bis_hits[j].4) <= 16.0 {
+                let mid = lerp(bis_hits[i].4, bis_hits[j].4, 0.5);
+                if is_valid_internal_cut(poly, poly[bis_hits[i].0], mid, &adj_edges(n, bis_hits[i].0))
+                    && is_valid_internal_cut(poly, poly[bis_hits[j].0], mid, &adj_edges(n, bis_hits[j].0))
+                {
+                    bis_hits[i].4 = mid;
+                    bis_hits[j].4 = mid;
                 }
-                let mut sc = t / perim;
-                // HUGE bonus for hitting another reflex vertex (e.g., `E`'s collinear spine line!!).
-                if let Some(sv) = snap_v {
-                    if is_reflex(poly, sv) {
-                        sc *= 0.25;
+            }
+        }
+    }
+
+    for (rv, t, ei, snap_v, target_pt) in bis_hits {
+        let mut sc = t / perim;
+        // Prefer shortest clean bisectors, with a slight bonus for hitting a real corner vertex.
+        if let Some(sv) = snap_v {
+            sc *= if is_reflex(poly, sv) { 0.70 } else { 0.85 };
+        }
+        consider(CutCandidate { from_v: rv, to_edge: ei, to_v: snap_v, to_pt: target_pt, score: sc });
+    }
+    drop(consider);
+
+    // Safety fallback: if no bisector ray was valid, try edge extensions.
+    if best.is_none() {
+        for &rv in &reflex {
+            let p = poly[rv];
+            let prev_v = poly[(rv + n - 1) % n];
+            let next_v = poly[(rv + 1) % n];
+            let skip = adj_edges(n, rv);
+            for &dir in &[normalize(sub(p, prev_v)), normalize(sub(p, next_v))] {
+                if let Some((t, ei, hp)) = ray_hit_poly(poly, p, dir, &skip) {
+                    let ea = poly[ei];
+                    let eb = poly[(ei + 1) % n];
+                    let snap_v = if dist(hp, ea) < 5.0 {
+                        Some(ei)
+                    } else if dist(hp, eb) < 5.0 {
+                        Some((ei + 1) % n)
                     } else {
-                        sc *= 0.72;
+                        None
+                    };
+                    let target_pt = snap_v.map(|v| poly[v]).unwrap_or(hp);
+                    if is_valid_internal_cut(poly, p, target_pt, &skip) {
+                        let cand = CutCandidate { from_v: rv, to_edge: ei, to_v: snap_v, to_pt: target_pt, score: t / perim };
+                        if best.as_ref().map(|b| cand.score < b.score).unwrap_or(true) {
+                            best = Some(cand);
+                        }
                     }
-                } else {
-                    sc *= 0.65; // extension cuts are generally much cleaner than arbitrary chords
-                }
-                consider(CutCandidate { from_v: rv, to_edge: ei, to_v: snap_v, to_pt: target_pt, score: sc });
-            }
-        }
-
-        // 2) **Reflex-to-reflex shortest chord** (cleanly cuts `Y` neck, `H`, `K`, `X`, `E`).
-        for &ov in &reflex {
-            if ov == rv || (ov + 1) % n == rv || (rv + 1) % n == ov {
-                continue;
-            }
-            let q = poly[ov];
-            let d = dist(p, q);
-            if d > perim * 0.45 {
-                continue;
-            }
-            if !is_valid_internal_cut(poly, p, q, &[skip[0], skip[1], (ov + n - 1) % n, ov]) {
-                continue;
-            }
-            // Prefer chords aligned with an incoming edge of `rv` or `ov`
-            let sc = (d / perim) * 0.48;
-            consider(CutCandidate { from_v: rv, to_edge: ov, to_v: Some(ov), to_pt: q, score: sc });
-        }
-
-        // 3) **Bisector miter cut** (especially gorgeous on single-elbow `L` / `V` corners!).
-        if single_reflex {
-            let bis = normalize(add(d_in, d_out));
-            if let Some((t, ei, hp)) = ray_hit_poly(poly, p, bis, &skip) {
-                let ea = poly[ei];
-                let eb = poly[(ei + 1) % n];
-                let snap_v = if dist(hp, ea) < 6.0 {
-                    Some(ei)
-                } else if dist(hp, eb) < 6.0 {
-                    Some((ei + 1) % n)
-                } else {
-                    None
-                };
-                let target_pt = snap_v.map(|v| poly[v]).unwrap_or(hp);
-                if is_valid_internal_cut(poly, p, target_pt, &skip) {
-                    let sc = (t / perim) * 0.35; // beat orthogonal extension on pure 2-bar `L`!
-                    consider(CutCandidate { from_v: rv, to_edge: ei, to_v: snap_v, to_pt: target_pt, score: sc });
                 }
             }
         }
@@ -438,7 +448,7 @@ fn decompose_at_reflex(poly: &[Point], internal_in: &[bool], depth: usize, out: 
         return;
     };
 
-    // Mark the newly created seam edge on both halves as `internal` (for subtle overlap).
+    // Mark the newly created seam edge on both halves as `internal`.
     let mark_seam = |sub_p: &[Point], p_a: Point, p_b: Point| -> Vec<bool> {
         let mut flags = vec![false; sub_p.len()];
         for i in 0..sub_p.len() {
@@ -449,7 +459,6 @@ fn decompose_at_reflex(poly: &[Point], internal_in: &[bool], depth: usize, out: 
             if is_new {
                 flags[i] = true;
             } else {
-                // Inherit internal flag if this edge matches an original internal edge
                 let mid = lerp(ea, eb, 0.5);
                 for k in 0..poly.len() {
                     if internal_in.get(k).copied().unwrap_or(false)
@@ -485,12 +494,14 @@ fn extract_bar_rails(
         return None;
     }
 
-    // Choose the bar's **dominant stroke direction `u`** via length-squared-weighted edge
-    // orientation (so the two long parallel rails dominate over short end caps).
-    // For short protruding stubs (like `E`'s middle bar where edges nearly form a square so
-    // `2*angle` cancels toward zero!), lock `u` strictly perpendicular to the internal seam!
+    // Choose the bar's **dominant stroke direction `u`** strictly from its **OUTER boundary
+    // edges** (ignoring diagonal internal red miter seams so the stitch direction always runs
+    // perpendicular to the letter's real outer walls—matching the user's blue-arrow rule!).
     let (mut s_cos2, mut s_sin2, mut sum_l2) = (0.0, 0.0, 0.0);
     for i in 0..n {
+        if bar.internal_edges.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         let a = poly[i];
         let b = poly[(i + 1) % n];
         let dx = b.x - a.x;
@@ -501,25 +512,22 @@ fn extract_bar_rails(
         s_sin2 += l2 * (2.0 * ang).sin();
         sum_l2 += l2;
     }
-    let axis_strength = (s_cos2 * s_cos2 + s_sin2 * s_sin2).sqrt() / sum_l2.max(1e-6);
-    let axis_ang = 0.5 * s_sin2.atan2(s_cos2);
-    let mut u = Point::new(axis_ang.cos(), axis_ang.sin());
-    let mut v = Point::new(-u.y, u.x);
-
-    let seam_indices: Vec<usize> = (0..n)
-        .filter(|&i| bar.internal_edges.get(i).copied().unwrap_or(false))
-        .collect();
-    // Only override on genuinely near-square / ambiguous bars (e.g. `E`'s middle bar),
-    // never on long mitered legs like `L`'s vertical stem!
-    if seam_indices.len() == 1 && axis_strength < 0.45 {
-        let si = seam_indices[0];
-        let sa = poly[si];
-        let sb = poly[(si + 1) % n];
-        let seam_dir = normalize(sub(sb, sa));
-        let seam_perp = Point::new(-seam_dir.y, seam_dir.x);
-        u = seam_perp;
-        v = seam_dir;
+    if sum_l2 < 1e-4 {
+        // Fallback if all edges are internal (rare interior wedge)
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let l2 = dx * dx + dy * dy;
+            let ang = dy.atan2(dx);
+            s_cos2 += l2 * (2.0 * ang).cos();
+            s_sin2 += l2 * (2.0 * ang).sin();
+        }
     }
+    let axis_ang = 0.5 * s_sin2.atan2(s_cos2);
+    let u = Point::new(axis_ang.cos(), axis_ang.sin());
+    let v = Point::new(-u.y, u.x);
 
     // Project all vertices onto `(u, v)`.
     let proj: Vec<(f64, f64)> = poly.iter().map(|&p| (dot(p, u), dot(p, v))).collect();
@@ -589,13 +597,23 @@ fn extract_bar_rails(
         if vmax - vmin < 0.8 {
             continue;
         }
+        // Needle-safe chevron tip handling: prevent collapsing multiple stitches onto a
+        // razor-sharp single needle hole (< 0.55 mm wide) by fanning slightly.
+        let mut lo_v = vmin - pull_half;
+        let mut hi_v = vmax + pull_half;
+        let is_internal_tip = (tu <= u_min + 0.8 && start_internal) || (tu >= u_max - 0.8 && end_internal);
+        if is_internal_tip && (hi_v - lo_v) < 5.5 {
+            let mid_v = 0.5 * (lo_v + hi_v);
+            lo_v = mid_v - 2.75;
+            hi_v = mid_v + 2.75;
+        }
         if k == 0 && start_internal {
             tu = u0;
         } else if k == n_stations && end_internal {
             tu = u1;
         }
-        let lo = add(mul(u, tu), mul(v, vmin - pull_half));
-        let hi = add(mul(u, tu), mul(v, vmax + pull_half));
+        let lo = add(mul(u, tu), mul(v, lo_v));
+        let hi = add(mul(u, tu), mul(v, hi_v));
         left_pts.push(lo);
         right_pts.push(hi);
     }
@@ -797,7 +815,7 @@ pub fn try_generate_poly_satin_fill(
     }
 
     let pull_half = (params.pull_comp * 0.5).max(0.0);
-    let seam_overlap = 2.8; // 0.28 mm tuck across internal seams prevents pull gaps
+    let seam_overlap = 2.2; // 0.22 mm miter registration overlap across internal seams
 
     let mut extracted = Vec::new();
     for b in &bars {
@@ -813,9 +831,39 @@ pub fn try_generate_poly_satin_fill(
         return false;
     }
 
-    // Sew smaller secondary bars FIRST, largest dominant stem(s) LAST cleanly on top!
-    extracted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-    for (_, l, r) in &extracted {
+    // Sequence adjacent bars top-to-bottom / nearest-neighbor so the machine flows smoothly
+    // around `E` and `L` instead of hopping back and forth!
+    let mut order: Vec<(Vec<Point>, Vec<Point>)> = Vec::with_capacity(extracted.len());
+    let mut remaining: Vec<(f64, Vec<Point>, Vec<Point>)> = extracted;
+    // Start with the smallest/top-left-most segment
+    remaining.sort_by(|a, b| {
+        let cy_a = a.1[0].y;
+        let cy_b = b.1[0].y;
+        cy_a.partial_cmp(&cy_b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let (_, first_l, first_r) = remaining.remove(0);
+    let mut cur_end = lerp(*first_l.last().unwrap(), *first_r.last().unwrap(), 0.5);
+    order.push((first_l, first_r));
+    while !remaining.is_empty() {
+        let (best_i, rev) = (0..remaining.len())
+            .flat_map(|i| {
+                let s = lerp(remaining[i].1[0], remaining[i].2[0], 0.5);
+                let e = lerp(*remaining[i].1.last().unwrap(), *remaining[i].2.last().unwrap(), 0.5);
+                [(i, false, dist(cur_end, s)), (i, true, dist(cur_end, e))]
+            })
+            .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, r, _)| (i, r))
+            .unwrap();
+        let (_, mut l, mut r) = remaining.remove(best_i);
+        if rev {
+            l.reverse();
+            r.reverse();
+        }
+        cur_end = lerp(*l.last().unwrap(), *r.last().unwrap(), 0.5);
+        order.push((l, r));
+    }
+
+    for (l, r) in &order {
         emit_rail_pair(pat, l, r, params);
     }
     true

@@ -205,3 +205,40 @@ fn satin_fill_on_ring_is_one_continuous_loop() {
         .count();
     assert_eq!(hole_hits, 0, "found {} stitches inside O hole!", hole_hits);
 }
+
+#[test]
+fn satin_fill_bisector_miters_letter_e_and_l() {
+    // Letter E with tapered perspective top/bottom bars
+    let letter_e = vec![
+        Point::new(0.0, 0.0),
+        Point::new(260.0, 60.0),
+        Point::new(260.0, 150.0),
+        Point::new(100.0, 120.0),
+        Point::new(100.0, 200.0),
+        Point::new(220.0, 200.0),
+        Point::new(220.0, 290.0),
+        Point::new(100.0, 290.0),
+        Point::new(100.0, 370.0),
+        Point::new(260.0, 340.0),
+        Point::new(260.0, 430.0),
+        Point::new(0.0, 500.0),
+    ];
+    let mut pe = Pattern::new("E");
+    generate_satin_fill(&mut pe, &[letter_e], &StitchParams { satin_density: 4.2, pull_comp: 2.0, ..Default::default() });
+    let se = pe.stats(650.0);
+    assert_eq!(se.trim_count, 5, "expected E to split into 5 bisector-mitered segments, got {}", se.trim_count);
+
+    // Letter L with slanted foot
+    let letter_l = vec![
+        Point::new(0.0, 30.0),
+        Point::new(100.0, 0.0),
+        Point::new(100.0, 360.0),
+        Point::new(300.0, 410.0),
+        Point::new(300.0, 500.0),
+        Point::new(0.0, 430.0),
+    ];
+    let mut pl = Pattern::new("L");
+    generate_satin_fill(&mut pl, &[letter_l], &StitchParams { satin_density: 4.2, pull_comp: 2.0, ..Default::default() });
+    let sl = pl.stats(650.0);
+    assert_eq!(sl.trim_count, 2, "expected L to split into 2 bisector-mitered segments, got {}", sl.trim_count);
+}
