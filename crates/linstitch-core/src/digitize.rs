@@ -546,6 +546,9 @@ pub fn generate_satin_fill(
     if rings.is_empty() {
         return;
     }
+    if crate::poly_satin::try_generate_poly_satin_fill(pat, rings, params) {
+        return;
+    }
     if crate::satin_col::try_generate_medial_satin_fill(pat, rings, params) {
         return;
     }
