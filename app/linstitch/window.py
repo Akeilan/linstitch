@@ -1,6 +1,7 @@
 """Main GTK3 window for LinStitch Essentials embroidery studio."""
 
 import os
+import time
 from typing import List, Optional, Tuple
 
 import gi
@@ -55,6 +56,15 @@ button:checked {
     border-color: #3ab39c;
     color: #ffffff;
 }
+button.sim-cta {
+    background-color: #256f63;
+    border-color: #3ab39c;
+    color: #f4fbf9;
+    font-weight: bold;
+}
+button.sim-cta:hover {
+    background-color: #2e8779;
+}
 entry, spinbutton entry {
     background-color: #1b1e24;
     color: #e6ebf2;
@@ -80,6 +90,13 @@ class LinStitchWindow(Gtk.Window):
     def __init__(self, initial_files: Optional[List[str]] = None):
         super().__init__(title=f"LinStitch {VERSION}")
         self.set_default_size(1340, 820)
+        icon_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "icons", "linstitch.svg")
+        if os.path.exists(icon_path):
+            try:
+                self.set_icon_from_file(icon_path)
+            except Exception:
+                pass
+        self.set_icon_name("linstitch")
         self.connect("destroy", Gtk.main_quit)
         self._apply_css()
 
@@ -91,6 +108,9 @@ class LinStitchWindow(Gtk.Window):
         self._redo_stack: List[Tuple[str, List[DesignLayer], int]] = []
         self._sim_timer: Optional[int] = None
         self._sim_playing: bool = False
+        self._sim_mult: float = 1.0  # 1.0 = exact real-time machine SPM
+        self._sim_last_t: float = 0.0
+        self._sim_accum: float = 0.0
         self._updating_ui: bool = False
 
         self._build_ui()
@@ -170,6 +190,14 @@ class LinStitchWindow(Gtk.Window):
         self.hoop_combo.connect("changed", self._on_hoop_changed)
         tb.pack_start(self.hoop_combo, False, False, 0)
         btn("Fit", "Fit hoop in view (F)", lambda: self.canvas.fit_hoop())
+
+        tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+        self.tb_sim_btn = btn(
+            "▶ Simulate",
+            "Watch real-time stitching simulation at 1× machine speed",
+            self._sim_start_realtime,
+        )
+        self.tb_sim_btn.get_style_context().add_class("sim-cta")
 
         self.toggle_3d = Gtk.ToggleButton(label="3D")
         self.toggle_3d.set_active(True)
@@ -276,13 +304,26 @@ class LinStitchWindow(Gtk.Window):
         sim.pack_start(self.sim_scale, True, True, 4)
 
         self.sim_readout = Gtk.Label(label="All stitches")
-        self.sim_readout.set_size_request(110, -1)
+        self.sim_readout.set_size_request(175, -1)
         sim.pack_start(self.sim_readout, False, False, 2)
 
-        sim.pack_start(Gtk.Label(label="Speed:"), False, False, 2)
-        self.sim_speed = Gtk.SpinButton.new_with_range(20, 4000, 50)
-        self.sim_speed.set_value(450)
-        sim.pack_start(self.sim_speed, False, False, 0)
+        self.sim_mult_btns = {}
+        for mult, label in ((1.0, "1×"), (5.0, "5×"), (25.0, "25×")):
+            mb = Gtk.ToggleButton(label=label)
+            mb.set_active(mult == 1.0)
+            mb.set_tooltip_text(
+                "Real-time machine pace" if mult == 1.0 else f"{int(mult)}× machine speed"
+            )
+            mb.connect("toggled", self._on_sim_mult_toggled, mult)
+            sim.pack_start(mb, False, False, 0)
+            self.sim_mult_btns[mult] = mb
+
+        sim.pack_start(Gtk.Label(label="SPM:"), False, False, 2)
+        self.sim_spm = Gtk.SpinButton.new_with_range(200, 1200, 50)
+        self.sim_spm.set_value(650)
+        self.sim_spm.set_tooltip_text("Machine stitches per minute (used for 1× real-time & sew estimate)")
+        self.sim_spm.connect("value-changed", lambda *_: (self._refresh_inspector(), self._refresh_sim_bounds()))
+        sim.pack_start(self.sim_spm, False, False, 0)
 
         # Right sidebar: Properties, Transform, Recalc, Stats
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -493,6 +534,7 @@ class LinStitchWindow(Gtk.Window):
         self._updating_ui = False
 
         # Total visible stats
+        spm = float(self.sim_spm.get_value()) if hasattr(self, "sim_spm") else 650.0
         tot_st = tot_j = tot_tr = tot_blk = 0
         tot_sec = 0.0
         min_x = min_y = 10**9
@@ -500,7 +542,7 @@ class LinStitchWindow(Gtk.Window):
         for l in self.layers:
             if not l.visible:
                 continue
-            s = l.pattern.stats()
+            s = l.pattern.stats(spm)
             tot_st += s.stitch_count
             tot_j += s.jump_count
             tot_tr += s.trim_count
@@ -523,7 +565,7 @@ class LinStitchWindow(Gtk.Window):
             f"Stitches: {tot_st:,}\n"
             f"Colors: {tot_blk}   Jumps: {tot_j}   Trims: {tot_tr}\n"
             f"Size: {w_mm:.1f} × {h_mm:.1f} mm  ({w_mm/25.4:.2f} × {h_mm/25.4:.2f}\")\n"
-            f"Est. sew time (@650 SPM): {mins}m {secs:02d}s"
+            f"Est. sew time (@{int(spm)} SPM): {mins}m {secs:02d}s"
         )
         hoop = hoop_by_id(self.hoop_id)
         hw, hh = hoop.width_mm * 0.5, hoop.height_mm * 0.5
@@ -540,16 +582,21 @@ class LinStitchWindow(Gtk.Window):
 
     def _refresh_sim_bounds(self) -> None:
         total = max(1, self._total_visible_stitches())
+        spm = float(self.sim_spm.get_value()) if hasattr(self, "sim_spm") else 650.0
+        tot_sec = total / max(spm / 60.0, 1.0)
         self._updating_ui = True
         self.sim_scale.set_range(0, total)
         if self.canvas.sim_limit is None:
             self.sim_scale.set_value(total)
-            self.sim_readout.set_text(f"All ({total:,})")
+            self.sim_readout.set_text(f"All ({total:,}) · {int(tot_sec//60)}:{int(tot_sec%60):02d}")
         else:
             val = min(self.canvas.sim_limit, total)
             self.canvas.sim_limit = val
             self.sim_scale.set_value(val)
-            self.sim_readout.set_text(f"{val:,} / {total:,}")
+            el_sec = val / max(spm / 60.0, 1.0)
+            self.sim_readout.set_text(
+                f"{val:,}/{total:,} · {int(el_sec//60)}:{int(el_sec%60):02d}/{int(tot_sec//60)}:{int(tot_sec%60):02d}"
+            )
         self._updating_ui = False
 
     def _sync_hoop_combo(self) -> None:
@@ -789,9 +836,51 @@ class LinStitchWindow(Gtk.Window):
         self._status("Redid action")
 
     # ---- Simulator ----
+    def _on_sim_mult_toggled(self, btn: Gtk.ToggleButton, mult: float) -> None:
+        if self._updating_ui:
+            return
+        self._updating_ui = True
+        for m, b in self.sim_mult_btns.items():
+            b.set_active(m == mult)
+        self._updating_ui = False
+        self._sim_mult = mult
+        if self._sim_playing:
+            self._status(
+                f"Simulating at {int(mult)}× ({self.sim_spm.get_value()*mult:.0f} SPM)"
+            )
+
+    def _sim_start_realtime(self) -> None:
+        if self._sim_playing and self._sim_mult == 1.0:
+            self._sim_stop()
+            self._status("Simulation paused")
+            return
+        total = self._total_visible_stitches()
+        if total == 0:
+            return
+        self._updating_ui = True
+        for m, b in self.sim_mult_btns.items():
+            b.set_active(m == 1.0)
+        self._updating_ui = False
+        self._sim_mult = 1.0
+        if self.canvas.sim_limit is None or self.canvas.sim_limit >= total:
+            self.canvas.sim_limit = 0
+        self._sim_playing = True
+        self._sim_last_t = time.monotonic()
+        self._sim_accum = 0.0
+        self.sim_play_btn.set_label("⏸ Pause")
+        if hasattr(self, "tb_sim_btn"):
+            self.tb_sim_btn.set_label("⏸ Pause")
+        if self._sim_timer is None:
+            self._sim_timer = GLib.timeout_add(33, self._sim_tick)
+        self._refresh_sim_bounds()
+        self.canvas.queue_draw()
+        self._status(f"Simulating real-time at {int(self.sim_spm.get_value())} SPM (1×)")
+
     def _sim_stop(self) -> None:
         self._sim_playing = False
         self.sim_play_btn.set_label("▶ Play")
+        if hasattr(self, "tb_sim_btn"):
+            self.tb_sim_btn.set_label("▶ Simulate")
         if self._sim_timer is not None:
             GLib.source_remove(self._sim_timer)
             self._sim_timer = None
@@ -799,12 +888,14 @@ class LinStitchWindow(Gtk.Window):
     def _sim_reset(self) -> None:
         self._sim_stop()
         self.canvas.sim_limit = 0
+        self._sim_accum = 0.0
         self._refresh_sim_bounds()
         self.canvas.queue_draw()
 
     def _sim_show_all(self) -> None:
         self._sim_stop()
         self.canvas.sim_limit = None
+        self._sim_accum = 0.0
         self._refresh_sim_bounds()
         self.canvas.queue_draw()
 
@@ -818,20 +909,33 @@ class LinStitchWindow(Gtk.Window):
         if self.canvas.sim_limit is None or self.canvas.sim_limit >= total:
             self.canvas.sim_limit = 0
         self._sim_playing = True
+        self._sim_last_t = time.monotonic()
+        self._sim_accum = 0.0
         self.sim_play_btn.set_label("⏸ Pause")
+        if hasattr(self, "tb_sim_btn"):
+            self.tb_sim_btn.set_label("⏸ Pause")
         self._sim_timer = GLib.timeout_add(33, self._sim_tick)
 
     def _sim_tick(self) -> bool:
         if not self._sim_playing:
             return False
+        now = time.monotonic()
+        dt = max(0.0, min(0.25, now - self._sim_last_t))
+        self._sim_last_t = now
+        rate_sps = (float(self.sim_spm.get_value()) / 60.0) * self._sim_mult
+        self._sim_accum += rate_sps * dt
+        advance = int(self._sim_accum)
+        if advance < 1:
+            return True
+        self._sim_accum -= advance
         total = self._total_visible_stitches()
-        step = max(1, int(self.sim_speed.get_value() * 0.033))
-        nxt = (self.canvas.sim_limit or 0) + step
+        nxt = (self.canvas.sim_limit or 0) + advance
         if nxt >= total:
             self.canvas.sim_limit = total
             self._refresh_sim_bounds()
             self.canvas.queue_draw()
             self._sim_stop()
+            self._status("Simulation complete")
             return False
         self.canvas.sim_limit = nxt
         self._refresh_sim_bounds()

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LinStitch
+Comment=Clean-room machine embroidery studio
+Exec=/home/ron/src/linstitch/run.sh %F
+Icon=linstitch
+Terminal=false
+Categories=Graphics;Design;
+MimeType=application/x-linstitch;
