@@ -12,6 +12,7 @@ from gi.repository import Gdk, GLib, Gtk
 from . import VERSION
 from .canvas import HoopCanvas
 from .core import CMD_COLOR_CHANGE, CMD_STITCH, PatternHandle, Thread
+from .digitize_ui import DigitizeDialog
 from .hoops import DEFAULT_HOOP_ID, HOOPS, hoop_by_id
 from .project import DesignLayer, load_project, save_project
 
@@ -174,6 +175,7 @@ class LinStitchWindow(Gtk.Window):
         btn("New", "Clear hoop and start a new project", self._new_project)
         btn("Open", "Open project (.linstitch) or embroidery file", lambda: self._open_dialog(merge=False))
         btn("Merge", "Add another design into the hoop", lambda: self._open_dialog(merge=True))
+        btn("Digitize", "Turn a PNG, JPG, or SVG into embroidery stitches", self._open_digitize)
         btn("Save", "Save native .linstitch project", self._save_project)
         btn("Export", "Export to DST, PES, JEF, EXP, or VP3", self._export_dialog)
 
@@ -422,6 +424,11 @@ class LinStitchWindow(Gtk.Window):
         b_merge.set_tooltip_text("Combine all visible layers into one stitch file")
         b_merge.connect("clicked", lambda *_: self._flatten_layers())
         o_card.pack_start(b_merge, False, False, 0)
+
+        b_baste = Gtk.Button(label="Add Basting Box")
+        b_baste.set_tooltip_text("Generate a removable tack-down box around the design")
+        b_baste.connect("clicked", lambda *_: self._add_basting_box())
+        o_card.pack_start(b_baste, False, False, 0)
 
         # Stats Card
         s_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -787,6 +794,55 @@ class LinStitchWindow(Gtk.Window):
         self.selected_idx = 0
         self._refresh_all()
         self._status(f"Flattened {len(vis)} layers")
+
+    def _add_basting_box(self) -> None:
+        vis = [l for l in self.layers if l.visible]
+        if not vis:
+            self._status("Add a design first before adding a basting box")
+            return
+        min_x = min_y = 10**9
+        max_x = max_y = -(10**9)
+        for l in vis:
+            s = l.pattern.stats()
+            if s.stitch_count > 0:
+                min_x = min(min_x, s.min_x)
+                min_y = min(min_y, s.min_y)
+                max_x = max(max_x, s.max_x)
+                max_y = max(max_y, s.max_y)
+        if min_x > max_x:
+            return
+        self._push_undo()
+        b = PatternHandle.basting_box(
+            width=max_x - min_x,
+            height=max_y - min_y,
+            cx=(min_x + max_x) // 2,
+            cy=(min_y + max_y) // 2,
+            margin=50,
+            stitch_len=45.0,
+        )
+        self.layers.insert(0, DesignLayer(name="Basting Box", pattern=b, visible=True))
+        self.selected_idx = 0
+        self._refresh_all()
+        self._status("Added 5 mm basting box underneath design")
+
+    def _open_digitize(self) -> None:
+        dlg = DigitizeDialog(self)
+        if dlg.run() == Gtk.ResponseType.OK:
+            try:
+                new_layers = dlg.build_layers()
+                self._push_undo()
+                self.layers.extend(new_layers)
+                self.selected_idx = len(self.layers) - 1
+                self.canvas.sim_limit = None
+                self._refresh_all()
+                self.canvas.fit_hoop()
+                tot = sum(l.pattern.stats().stitch_count for l in new_layers)
+                self._status(
+                    f"Digitized {len(new_layers)} region(s) ({tot:,} stitches)"
+                )
+            except Exception as e:
+                self._error("Digitize failed", str(e))
+        dlg.destroy()
 
     def _add_sample(self, kind: int) -> None:
         self._push_undo()

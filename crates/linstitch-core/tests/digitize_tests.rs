@@ -1,0 +1,91 @@
+use linstitch_core::digitize::{
+    basting_box, generate_applique, generate_bean, generate_running, generate_satin,
+    generate_tatami, Point, StitchParams,
+};
+use linstitch_core::pattern::{Pattern, StitchCmd, Thread};
+
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Point> {
+    vec![
+        Point::new(x0, y0),
+        Point::new(x1, y0),
+        Point::new(x1, y1),
+        Point::new(x0, y1),
+    ]
+}
+
+#[test]
+fn running_and_bean_with_locks() {
+    let line = [Point::new(0.0, 0.0), Point::new(200.0, 0.0)];
+    let sp = StitchParams {
+        stitch_len: 25.0,
+        lock_stitches: true,
+        ..Default::default()
+    };
+
+    let mut run = Pattern::new("run");
+    generate_running(&mut run, &line, false, &sp);
+    let mut bean = Pattern::new("bean");
+    generate_bean(&mut bean, &line, false, &sp);
+
+    let r_st = run.stats(650.0).stitch_count;
+    let b_st = bean.stats(650.0).stitch_count;
+    assert!(r_st >= 12, "expected running + lock stitches, got {}", r_st);
+    assert!(b_st >= r_st + 16, "expected bean to add 2 extra passes per segment, got {} vs {}", b_st, r_st);
+}
+
+#[test]
+fn satin_border_produces_dense_zigzags() {
+    let mut p = Pattern::new("satin");
+    let sp = StitchParams {
+        satin_width: 30.0,
+        satin_density: 4.0,
+        underlay: true,
+        lock_stitches: true,
+        ..Default::default()
+    };
+    generate_satin(&mut p, &rect(-100.0, -100.0, 100.0, 100.0), true, &sp);
+    let st = p.stats(650.0);
+    assert!(st.stitch_count > 180, "expected dense satin, got {}", st.stitch_count);
+    assert!(p.bounds().width() >= 220, "expected pull comp + satin width");
+}
+
+#[test]
+fn tatami_fill_respects_hole_and_angle() {
+    let outer = rect(-200.0, -200.0, 200.0, 200.0);
+    let hole = rect(-80.0, -80.0, 80.0, 80.0);
+    let mut p = Pattern::new("donut");
+    let sp = StitchParams {
+        angle_deg: 35.0,
+        row_spacing: 6.0,
+        stitch_len: 30.0,
+        stagger: 0.33,
+        pull_comp: 0.0,
+        underlay: false,
+        lock_stitches: true,
+        ..Default::default()
+    };
+    generate_tatami(&mut p, &[outer, hole], &sp);
+    let st = p.stats(650.0);
+    assert!(st.stitch_count > 300, "expected tatami fill, got {}", st.stitch_count);
+
+    // Ensure no top-fill stitch point lands strictly inside the hole.
+    let inside = p.stitches.iter().filter(|s| {
+        s.command() == StitchCmd::Stitch && s.x.abs() < 75 && s.y.abs() < 75
+    }).count();
+    assert_eq!(inside, 0, "found {} stitches inside hole!", inside);
+}
+
+#[test]
+fn applique_inserts_two_stops() {
+    let mut p = Pattern::new("app");
+    generate_applique(&mut p, &rect(-100.0, -100.0, 100.0, 100.0), Thread::rgb(220, 40, 60), &StitchParams::default());
+    let stops = p.stitches.iter().filter(|s| s.command() == StitchCmd::Stop).count();
+    assert_eq!(stops, 2);
+}
+
+#[test]
+fn basting_box_frames_design() {
+    let b = basting_box(50, 40.0, 400, 300, 0, 0);
+    assert_eq!(b.bounds().width(), 500);
+    assert_eq!(b.bounds().height(), 400);
+}

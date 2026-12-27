@@ -1,0 +1,185 @@
+"""Interactive PNG/JPG/SVG -> Embroidery Stitch Digitizer dialog."""
+
+import os
+from typing import List, Optional
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+
+from .core import PatternHandle, StitchParams, Thread
+from .project import DesignLayer
+from .vector_trace import DigitizeRegion, parse_svg, trace_image
+
+
+class DigitizeDialog(Gtk.Dialog):
+    def __init__(self, parent: Gtk.Window, initial_path: Optional[str] = None):
+        super().__init__(
+            title="Digitize Image / SVG → Stitches",
+            transient_for=parent,
+            modal=True,
+        )
+        self.add_buttons(
+            Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL,
+            "Generate Stitches", Gtk.ResponseType.OK,
+        )
+        self.set_default_size(460, 420)
+        self.path: Optional[str] = initial_path
+
+        box = self.get_content_area()
+        box.set_border_width(12)
+        box.set_spacing(10)
+
+        # File row
+        frow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.path_entry = Gtk.Entry()
+        self.path_entry.set_editable(False)
+        self.path_entry.set_placeholder_text("Choose a PNG, JPG, or SVG file…")
+        if initial_path:
+            self.path_entry.set_text(initial_path)
+        b_pick = Gtk.Button(label="Browse…")
+        b_pick.connect("clicked", self._on_browse)
+        frow.pack_start(self.path_entry, True, True, 0)
+        frow.pack_start(b_pick, False, False, 0)
+        box.pack_start(frow, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=10, row_spacing=7)
+        box.pack_start(grid, False, False, 0)
+
+        def row(r: int, label: str, widget: Gtk.Widget) -> None:
+            grid.attach(Gtk.Label(label=label, xalign=0), 0, r, 1, 1)
+            grid.attach(widget, 1, r, 1, 1)
+
+        self.spin_width = Gtk.SpinButton.new_with_range(10.0, 320.0, 5.0)
+        self.spin_width.set_value(80.0)
+        row(0, "Target width (mm):", self.spin_width)
+
+        self.spin_colors = Gtk.SpinButton.new_with_range(2, 12, 1)
+        self.spin_colors.set_value(6)
+        row(1, "Max colors (PNG/JPG):", self.spin_colors)
+
+        self.spin_angle = Gtk.SpinButton.new_with_range(-90.0, 90.0, 5.0)
+        self.spin_angle.set_value(35.0)
+        row(2, "Tatami fill angle (°):", self.spin_angle)
+
+        self.spin_row = Gtk.SpinButton.new_with_range(0.25, 2.0, 0.05)
+        self.spin_row.set_digits(2)
+        self.spin_row.set_value(0.45)
+        row(3, "Fill row spacing (mm):", self.spin_row)
+
+        self.spin_len = Gtk.SpinButton.new_with_range(1.0, 6.0, 0.2)
+        self.spin_len.set_digits(1)
+        self.spin_len.set_value(2.8)
+        row(4, "Stitch length (mm):", self.spin_len)
+
+        self.spin_pull = Gtk.SpinButton.new_with_range(0.0, 1.0, 0.05)
+        self.spin_pull.set_digits(2)
+        self.spin_pull.set_value(0.20)
+        row(5, "Pull compensation (mm):", self.spin_pull)
+
+        self.stroke_combo = Gtk.ComboBoxText()
+        self.stroke_combo.append("2", "Satin Border")
+        self.stroke_combo.append("1", "Triple Bean")
+        self.stroke_combo.append("0", "Running Stitch")
+        self.stroke_combo.set_active_id("2")
+        row(6, "Outline / stroke stitch:", self.stroke_combo)
+
+        self.spin_satin_w = Gtk.SpinButton.new_with_range(0.8, 8.0, 0.2)
+        self.spin_satin_w.set_digits(1)
+        self.spin_satin_w.set_value(2.0)
+        row(7, "Satin outline width (mm):", self.spin_satin_w)
+
+        self.chk_bg = Gtk.CheckButton(label="Auto-skip solid corner background (PNG/JPG)")
+        self.chk_bg.set_active(True)
+        box.pack_start(self.chk_bg, False, False, 0)
+
+        self.chk_outline = Gtk.CheckButton(label="Add satin outline around filled regions")
+        self.chk_outline.set_active(False)
+        box.pack_start(self.chk_outline, False, False, 0)
+
+        self.chk_underlay = Gtk.CheckButton(label="Add stabilizing underlay")
+        self.chk_underlay.set_active(True)
+        box.pack_start(self.chk_underlay, False, False, 0)
+
+        self.chk_locks = Gtk.CheckButton(label="Add tie-in / tie-off lock stitches")
+        self.chk_locks.set_active(True)
+        box.pack_start(self.chk_locks, False, False, 0)
+
+        self.show_all()
+
+    def _on_browse(self, _btn) -> None:
+        dlg = Gtk.FileChooserDialog(
+            title="Select Artwork to Digitize",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Images & SVG")
+        for pat in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp", "*.svg", "*.PNG", "*.JPG", "*.SVG"):
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.path = dlg.get_filename()
+            self.path_entry.set_text(self.path)
+        dlg.destroy()
+
+    def build_layers(self) -> List[DesignLayer]:
+        if not self.path:
+            raise ValueError("Choose an image or SVG file first.")
+        ext = os.path.splitext(self.path)[1].lower()
+        target_w = self.spin_width.get_value()
+        if ext == ".svg":
+            regions = parse_svg(self.path, target_width_mm=target_w)
+        else:
+            regions = trace_image(
+                self.path,
+                target_width_mm=target_w,
+                max_colors=int(self.spin_colors.get_value()),
+                skip_corner_bg=self.chk_bg.get_active(),
+            )
+        if not regions:
+            raise ValueError("No stitchable shapes found in that file.")
+
+        params = StitchParams(
+            stitch_len=self.spin_len.get_value() * 10.0,
+            row_spacing=self.spin_row.get_value() * 10.0,
+            angle_deg=self.spin_angle.get_value(),
+            stagger=0.33,
+            satin_width=self.spin_satin_w.get_value() * 10.0,
+            satin_density=max(3.5, self.spin_row.get_value() * 10.0),
+            pull_comp=self.spin_pull.get_value() * 10.0,
+            underlay=self.chk_underlay.get_active(),
+            lock_stitches=self.chk_locks.get_active(),
+        )
+        stroke_mode = int(self.stroke_combo.get_active_id() or "2")
+        add_outline = self.chk_outline.get_active()
+        return regions_to_layers(regions, params, stroke_mode, add_outline)
+
+
+def regions_to_layers(
+    regions: List[DigitizeRegion],
+    params: StitchParams,
+    stroke_mode: int = 2,
+    add_outline: bool = False,
+) -> List[DesignLayer]:
+    """Converts traced/parsed regions into LinStitch `DesignLayer` objects using Rust core."""
+    layers: List[DesignLayer] = []
+    for idx, reg in enumerate(regions):
+        pat = PatternHandle.new(reg.name)
+        r, g, b = reg.rgb
+        pat.set_thread(0, Thread(r, g, b, name=reg.name, brand="Digitized", code=f"DG{idx+1:02d}"))
+        if reg.filled:
+            pat.gen_tatami(reg.rings, params)
+            if add_outline:
+                for ring in reg.rings:
+                    if len(ring) >= 3:
+                        pat.gen_stroke(ring, closed=True, mode=stroke_mode, params=params)
+        else:
+            for ring in reg.rings:
+                if len(ring) >= 2:
+                    pat.gen_stroke(ring, closed=reg.closed, mode=stroke_mode, params=params)
+        if pat.stats().stitch_count > 0:
+            layers.append(DesignLayer(name=reg.name, pattern=pat, visible=True))
+    return layers

@@ -1,5 +1,9 @@
 //! Clean C ABI bindings (`extern "C"`) for loading `liblinstitch_core.so` from Python `ctypes`.
 
+use crate::digitize::{
+    basting_box, generate_applique, generate_bean, generate_running, generate_satin,
+    generate_tatami, Point, StitchParams,
+};
 use crate::formats::{read_file, write_file};
 use crate::ops::{color_sort_safe, merge_into, remove_zero_stitches};
 use crate::pattern::{Pattern, PatternStats, Stitch, StitchCmd, Thread};
@@ -356,4 +360,131 @@ pub extern "C" fn ls_pattern_remove_zero_stitches(ptr: *mut Pattern) -> usize {
         return 0;
     }
     remove_zero_stitches(unsafe { &mut *ptr })
+}
+
+// ---- v0.2 Digitizing / Stitch Generator C ABI ----
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct CStitchParams {
+    pub stitch_len: f64,
+    pub row_spacing: f64,
+    pub angle_deg: f64,
+    pub stagger: f64,
+    pub satin_width: f64,
+    pub satin_density: f64,
+    pub pull_comp: f64,
+    pub underlay: c_int,
+    pub lock_stitches: c_int,
+}
+
+impl From<CStitchParams> for StitchParams {
+    fn from(c: CStitchParams) -> Self {
+        Self {
+            stitch_len: c.stitch_len,
+            row_spacing: c.row_spacing,
+            angle_deg: c.angle_deg,
+            stagger: c.stagger,
+            satin_width: c.satin_width,
+            satin_density: c.satin_density,
+            pull_comp: c.pull_comp,
+            underlay: c.underlay != 0,
+            lock_stitches: c.lock_stitches != 0,
+        }
+    }
+}
+
+unsafe fn read_points(xs: *const f64, ys: *const f64, len: usize) -> Vec<Point> {
+    if xs.is_null() || ys.is_null() || len == 0 {
+        return Vec::new();
+    }
+    let sx = std::slice::from_raw_parts(xs, len);
+    let sy = std::slice::from_raw_parts(ys, len);
+    (0..len).map(|i| Point::new(sx[i], sy[i])).collect()
+}
+
+/// mode: 0 = running, 1 = triple-bean, 2 = satin
+#[no_mangle]
+pub extern "C" fn ls_gen_stroke(
+    ptr: *mut Pattern,
+    xs: *const f64,
+    ys: *const f64,
+    len: usize,
+    closed: c_int,
+    mode: c_int,
+    params: CStitchParams,
+) {
+    if ptr.is_null() || len < 2 {
+        return;
+    }
+    let pat = unsafe { &mut *ptr };
+    let pts = unsafe { read_points(xs, ys, len) };
+    let sp: StitchParams = params.into();
+    match mode {
+        1 => generate_bean(pat, &pts, closed != 0, &sp),
+        2 => generate_satin(pat, &pts, closed != 0, &sp),
+        _ => generate_running(pat, &pts, closed != 0, &sp),
+    }
+    pat.ensure_end();
+}
+
+/// Generates a tatami fill across `ring_count` closed rings (outer + optional holes).
+/// `ring_lens` holds vertex count of each ring; `xs`/`ys` are concatenated flat arrays.
+#[no_mangle]
+pub extern "C" fn ls_gen_tatami(
+    ptr: *mut Pattern,
+    xs: *const f64,
+    ys: *const f64,
+    ring_lens: *const usize,
+    ring_count: usize,
+    params: CStitchParams,
+) {
+    if ptr.is_null() || xs.is_null() || ys.is_null() || ring_lens.is_null() || ring_count == 0 {
+        return;
+    }
+    let pat = unsafe { &mut *ptr };
+    let lens = unsafe { std::slice::from_raw_parts(ring_lens, ring_count) };
+    let total: usize = lens.iter().sum();
+    let all = unsafe { read_points(xs, ys, total) };
+    let mut rings = Vec::with_capacity(ring_count);
+    let mut off = 0usize;
+    for &rl in lens {
+        if rl >= 3 {
+            rings.push(all[off..off + rl].to_vec());
+        }
+        off += rl;
+    }
+    generate_tatami(pat, &rings, &params.into());
+    pat.ensure_end();
+}
+
+#[no_mangle]
+pub extern "C" fn ls_gen_applique(
+    ptr: *mut Pattern,
+    xs: *const f64,
+    ys: *const f64,
+    len: usize,
+    r: u8,
+    g: u8,
+    b: u8,
+    params: CStitchParams,
+) {
+    if ptr.is_null() || len < 3 {
+        return;
+    }
+    let pat = unsafe { &mut *ptr };
+    let pts = unsafe { read_points(xs, ys, len) };
+    generate_applique(pat, &pts, Thread::new(r, g, b, "Appliqué", "LinStitch", "APP"), &params.into());
+}
+
+#[no_mangle]
+pub extern "C" fn ls_gen_basting_box(
+    margin: i32,
+    stitch_len: f64,
+    width: i32,
+    height: i32,
+    cx: i32,
+    cy: i32,
+) -> *mut Pattern {
+    Box::into_raw(Box::new(basting_box(margin, stitch_len, width, height, cx, cy)))
 }

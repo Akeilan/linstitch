@@ -1,5 +1,6 @@
 //! LinStitch core library: clean-room embroidery stitch engine & multi-format codecs.
 
+pub mod digitize;
 pub mod ffi;
 pub mod formats;
 pub mod ops;

@@ -36,6 +36,46 @@ class _CStats(ctypes.Structure):
     ]
 
 
+class _CStitchParams(ctypes.Structure):
+    _fields_ = [
+        ("stitch_len", ctypes.c_double),
+        ("row_spacing", ctypes.c_double),
+        ("angle_deg", ctypes.c_double),
+        ("stagger", ctypes.c_double),
+        ("satin_width", ctypes.c_double),
+        ("satin_density", ctypes.c_double),
+        ("pull_comp", ctypes.c_double),
+        ("underlay", ctypes.c_int),
+        ("lock_stitches", ctypes.c_int),
+    ]
+
+
+@dataclass
+class StitchParams:
+    stitch_len: float = 28.0    # 0.1 mm (2.8 mm)
+    row_spacing: float = 4.5    # 0.1 mm (0.45 mm)
+    angle_deg: float = 0.0
+    stagger: float = 0.33
+    satin_width: float = 24.0   # 0.1 mm (2.4 mm)
+    satin_density: float = 4.5  # 0.1 mm (0.45 mm)
+    pull_comp: float = 2.0      # 0.1 mm (0.2 mm)
+    underlay: bool = True
+    lock_stitches: bool = True
+
+    def to_c(self) -> _CStitchParams:
+        return _CStitchParams(
+            stitch_len=float(self.stitch_len),
+            row_spacing=float(self.row_spacing),
+            angle_deg=float(self.angle_deg),
+            stagger=float(self.stagger),
+            satin_width=float(self.satin_width),
+            satin_density=float(self.satin_density),
+            pull_comp=float(self.pull_comp),
+            underlay=1 if self.underlay else 0,
+            lock_stitches=1 if self.lock_stitches else 0,
+        )
+
+
 @dataclass
 class Thread:
     r: int
@@ -141,6 +181,13 @@ def _load_lib() -> ctypes.CDLL:
     lib.ls_pattern_color_sort.restype = sz
     lib.ls_pattern_remove_zero_stitches.argtypes = [vp]
     lib.ls_pattern_remove_zero_stitches.restype = sz
+    f64p = ctypes.POINTER(ctypes.c_double)
+    szp = ctypes.POINTER(sz)
+    lib.ls_gen_stroke.argtypes = [vp, f64p, f64p, sz, ctypes.c_int, ctypes.c_int, _CStitchParams]
+    lib.ls_gen_tatami.argtypes = [vp, f64p, f64p, szp, sz, _CStitchParams]
+    lib.ls_gen_applique.argtypes = [vp, f64p, f64p, sz, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, _CStitchParams]
+    lib.ls_gen_basting_box.argtypes = [ctypes.c_int32, ctypes.c_double, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
+    lib.ls_gen_basting_box.restype = vp
     return lib
 
 
@@ -302,3 +349,61 @@ class PatternHandle:
 
     def remove_zero_stitches(self) -> int:
         return int(lib().ls_pattern_remove_zero_stitches(self._ptr))
+
+    def gen_stroke(
+        self,
+        pts: List[Tuple[float, float]],
+        closed: bool,
+        mode: int,
+        params: Optional[StitchParams] = None,
+    ) -> None:
+        if len(pts) < 2:
+            return
+        sp = (params or StitchParams()).to_c()
+        n = len(pts)
+        xs = (ctypes.c_double * n)(*(p[0] for p in pts))
+        ys = (ctypes.c_double * n)(*(p[1] for p in pts))
+        lib().ls_gen_stroke(self._ptr, xs, ys, n, 1 if closed else 0, int(mode), sp)
+
+    def gen_tatami(
+        self,
+        rings: List[List[Tuple[float, float]]],
+        params: Optional[StitchParams] = None,
+    ) -> None:
+        valid = [r for r in rings if len(r) >= 3]
+        if not valid:
+            return
+        sp = (params or StitchParams()).to_c()
+        flat_x = [p[0] for r in valid for p in r]
+        flat_y = [p[1] for r in valid for p in r]
+        lens = [len(r) for r in valid]
+        xs = (ctypes.c_double * len(flat_x))(*flat_x)
+        ys = (ctypes.c_double * len(flat_y))(*flat_y)
+        rl = (ctypes.c_size_t * len(lens))(*lens)
+        lib().ls_gen_tatami(self._ptr, xs, ys, rl, len(lens), sp)
+
+    def gen_applique(
+        self,
+        outer: List[Tuple[float, float]],
+        rgb: Tuple[int, int, int],
+        params: Optional[StitchParams] = None,
+    ) -> None:
+        if len(outer) < 3:
+            return
+        sp = (params or StitchParams()).to_c()
+        n = len(outer)
+        xs = (ctypes.c_double * n)(*(p[0] for p in outer))
+        ys = (ctypes.c_double * n)(*(p[1] for p in outer))
+        lib().ls_gen_applique(self._ptr, xs, ys, n, int(rgb[0]), int(rgb[1]), int(rgb[2]), sp)
+
+    @classmethod
+    def basting_box(
+        cls,
+        width: int,
+        height: int,
+        cx: int = 0,
+        cy: int = 0,
+        margin: int = 50,
+        stitch_len: float = 45.0,
+    ) -> "PatternHandle":
+        return cls(lib().ls_gen_basting_box(int(margin), float(stitch_len), int(width), int(height), int(cx), int(cy)))
