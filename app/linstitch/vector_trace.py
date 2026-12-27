@@ -255,9 +255,20 @@ def trace_image(
     if not np.any(fg_mask):
         return []
 
-    # Quantize only foreground colors via median cut
+    # Quantize ONLY foreground pixels so transparent/removed background doesn't waste palette slots.
+    fg_rgb = rgba[fg_mask, :3]
+    sample_count = min(len(fg_rgb), 4096)
+    if sample_count < len(fg_rgb):
+        idx = np.linspace(0, len(fg_rgb) - 1, sample_count, dtype=int)
+        pal_src = fg_rgb[idx]
+    else:
+        pal_src = fg_rgb
+    pal_img = Image.fromarray(pal_src.reshape(1, -1, 3), mode="RGB").quantize(
+        colors=max(2, min(16, int(max_colors))),
+        method=Image.Quantize.MEDIANCUT,
+    )
     rgb_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
-    q_img = rgb_img.quantize(colors=max(2, min(16, int(max_colors))), method=Image.Quantize.MEDIANCUT)
+    q_img = rgb_img.quantize(palette=pal_img, dither=Image.Dither.NONE)
     pal_flat = q_img.getpalette() or []
     idx_map = np.array(q_img, dtype=np.int32)
     idx_map[~fg_mask] = -1
@@ -345,7 +356,7 @@ def _parse_style(el: ET.Element) -> Dict[str, str]:
         if ":" in part:
             k, v = part.split(":", 1)
             d[k.strip().lower()] = v.strip()
-    for k in ("fill", "stroke", "stroke-width"):
+    for k in ("fill", "stroke", "stroke-width", "display", "visibility"):
         if k in el.attrib:
             d[k] = el.attrib[k]
     return d
@@ -417,7 +428,67 @@ def _quad(p0: Pt, p1: Pt, p2: Pt, steps: int = 10) -> List[Pt]:
     return out
 
 
-_PATH_TOK = re.compile(r"[MmLlHhVvCcSsQqZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+def _arc_points(
+    p0: Pt, rx: float, ry: float, x_rot_deg: float, large_arc: int, sweep: int, p1: Pt, max_steps: int = 24
+) -> List[Pt]:
+    """Converts an SVG elliptical arc (endpoint parameterization) into polyline points."""
+    x1, y1 = p0
+    x2, y2 = p1
+    if (x1 == x2 and y1 == y2) or rx == 0.0 or ry == 0.0:
+        return [p1]
+    rx, ry = abs(rx), abs(ry)
+    phi = math.radians(x_rot_deg % 360.0)
+    cos_p, sin_p = math.cos(phi), math.sin(phi)
+    dx2, dy2 = (x1 - x2) * 0.5, (y1 - y2) * 0.5
+    x1p = cos_p * dx2 + sin_p * dy2
+    y1p = -sin_p * dx2 + cos_p * dy2
+
+    lam = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry)
+    if lam > 1.0:
+        s = math.sqrt(lam)
+        rx *= s
+        ry *= s
+
+    rx2, ry2 = rx * rx, ry * ry
+    x1p2, y1p2 = x1p * x1p, y1p * y1p
+    num = max(0.0, rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2)
+    den = max(1e-12, rx2 * y1p2 + ry2 * x1p2)
+    coef = math.sqrt(num / den)
+    if bool(large_arc) == bool(sweep):
+        coef = -coef
+    cxp = coef * (rx * y1p / ry)
+    cyp = coef * (-ry * x1p / rx)
+    cx = cos_p * cxp - sin_p * cyp + (x1 + x2) * 0.5
+    cy = sin_p * cxp + cos_p * cyp + (y1 + y2) * 0.5
+
+    def vec_angle(ux: float, uy: float, vx: float, vy: float) -> float:
+        dot = ux * vx + uy * vy
+        mag = max(1e-12, math.hypot(ux, uy) * math.hypot(vx, vy))
+        ang = math.acos(max(-1.0, min(1.0, dot / mag)))
+        return -ang if (ux * vy - uy * vx) < 0.0 else ang
+
+    theta1 = vec_angle(1.0, 0.0, (x1p - cxp) / rx, (y1p - cyp) / ry)
+    dtheta = vec_angle(
+        (x1p - cxp) / rx, (y1p - cyp) / ry,
+        (-x1p - cxp) / rx, (-y1p - cyp) / ry,
+    )
+    if not sweep and dtheta > 0:
+        dtheta -= 2.0 * math.pi
+    elif sweep and dtheta < 0:
+        dtheta += 2.0 * math.pi
+
+    steps = max(4, min(max_steps, int(math.ceil(abs(dtheta) / (math.pi / 12.0)))))
+    out: List[Pt] = []
+    for k in range(1, steps + 1):
+        t = theta1 + dtheta * (k / steps)
+        ct, st = math.cos(t), math.sin(t)
+        px = cos_p * (rx * ct) - sin_p * (ry * st) + cx
+        py = sin_p * (rx * ct) + cos_p * (ry * st) + cy
+        out.append((px, py))
+    return out
+
+
+_PATH_TOK = re.compile(r"[MmLlHhVvCcSsQqAaZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 
 def _parse_path_d(d: str) -> List[Tuple[List[Pt], bool]]:
@@ -432,6 +503,9 @@ def _parse_path_d(d: str) -> List[Tuple[List[Pt], bool]]:
     def is_cmd(tok: str) -> bool:
         return len(tok) == 1 and tok.isalpha()
 
+    def need(count: int) -> bool:
+        return i + count <= len(toks) and all(not is_cmd(toks[i + k]) for k in range(count))
+
     while i < len(toks):
         if is_cmd(toks[i]):
             cmd = toks[i]
@@ -441,6 +515,8 @@ def _parse_path_d(d: str) -> List[Tuple[List[Pt], bool]]:
             continue
 
         if cmd in ("M", "m"):
+            if not need(2):
+                break
             if cur:
                 subpaths.append((cur, False))
                 cur = []
@@ -453,6 +529,8 @@ def _parse_path_d(d: str) -> List[Tuple[List[Pt], bool]]:
             cmd = "l" if cmd == "m" else "L"
             prev_ctrl = None
         elif cmd in ("L", "l"):
+            if not need(2):
+                break
             nx, ny = float(toks[i]), float(toks[i + 1])
             i += 2
             if cmd == "l":
@@ -461,16 +539,22 @@ def _parse_path_d(d: str) -> List[Tuple[List[Pt], bool]]:
             cur.append((x, y))
             prev_ctrl = None
         elif cmd in ("H", "h"):
+            if not need(1):
+                break
             nx = float(toks[i]); i += 1
             x = x + nx if cmd == "h" else nx
             cur.append((x, y))
             prev_ctrl = None
         elif cmd in ("V", "v"):
+            if not need(1):
+                break
             ny = float(toks[i]); i += 1
             y = y + ny if cmd == "v" else ny
             cur.append((x, y))
             prev_ctrl = None
         elif cmd in ("C", "c"):
+            if not need(6):
+                break
             vals = [float(toks[i + k]) for k in range(6)]; i += 6
             if cmd == "c":
                 p1 = (x + vals[0], y + vals[1])
@@ -482,6 +566,8 @@ def _parse_path_d(d: str) -> List[Tuple[List[Pt], bool]]:
             x, y = p3
             prev_ctrl = p2
         elif cmd in ("S", "s"):
+            if not need(4):
+                break
             vals = [float(toks[i + k]) for k in range(4)]; i += 4
             p1 = (2 * x - prev_ctrl[0], 2 * y - prev_ctrl[1]) if prev_ctrl else (x, y)
             if cmd == "s":
@@ -493,6 +579,8 @@ def _parse_path_d(d: str) -> List[Tuple[List[Pt], bool]]:
             x, y = p3
             prev_ctrl = p2
         elif cmd in ("Q", "q"):
+            if not need(4):
+                break
             vals = [float(toks[i + k]) for k in range(4)]; i += 4
             if cmd == "q":
                 p1 = (x + vals[0], y + vals[1])
@@ -502,6 +590,19 @@ def _parse_path_d(d: str) -> List[Tuple[List[Pt], bool]]:
             cur.extend(_quad((x, y), p1, p2))
             x, y = p2
             prev_ctrl = p1
+        elif cmd in ("A", "a"):
+            if not need(7):
+                break
+            rx, ry, rot = float(toks[i]), float(toks[i + 1]), float(toks[i + 2])
+            large_arc = int(float(toks[i + 3]))
+            sweep = int(float(toks[i + 4]))
+            nx, ny = float(toks[i + 5]), float(toks[i + 6])
+            i += 7
+            if cmd == "a":
+                nx += x; ny += y
+            cur.extend(_arc_points((x, y), rx, ry, rot, large_arc, sweep, (nx, ny)))
+            x, y = nx, ny
+            prev_ctrl = None
         elif cmd in ("Z", "z"):
             if cur:
                 subpaths.append((cur, True))
@@ -523,8 +624,12 @@ def parse_svg(path: str, target_width_mm: float = 80.0) -> List[DigitizeRegion]:
 
     def walk(el: ET.Element, mat, style_in: Dict[str, str]) -> None:
         tag = el.tag.split("}")[-1].lower()
+        if tag in ("defs", "clippath", "mask", "symbol", "lineargradient", "radialgradient", "pattern", "title", "desc", "metadata", "style"):
+            return
         st = dict(style_in)
         st.update(_parse_style(el))
+        if st.get("display", "").lower() == "none" or st.get("visibility", "").lower() == "hidden":
+            return
         tf = _parse_transform(el.attrib.get("transform", ""))
 
         def mul(m1, m2):
@@ -544,6 +649,12 @@ def parse_svg(path: str, target_width_mm: float = 80.0) -> List[DigitizeRegion]:
             return
         elif tag == "path":
             subpaths = _parse_path_d(el.attrib.get("d", ""))
+        elif tag == "line":
+            x1 = float(el.attrib.get("x1", 0))
+            y1 = float(el.attrib.get("y1", 0))
+            x2 = float(el.attrib.get("x2", 0))
+            y2 = float(el.attrib.get("y2", 0))
+            subpaths = [([(x1, y1), (x2, y2)], False)]
         elif tag == "rect":
             rx = float(el.attrib.get("x", 0))
             ry = float(el.attrib.get("y", 0))

@@ -192,12 +192,12 @@ pub fn generate_satin(pat: &mut Pattern, pts: &[Point], closed: bool, params: &S
     let mut normals = Vec::with_capacity(n);
     for i in 0..n {
         let prev = if i == 0 {
-            if closed { rs[n - 1] } else { rs[0] }
+            if closed && n > 2 { rs[n - 2] } else { rs[0] }
         } else {
             rs[i - 1]
         };
         let next = if i + 1 == n {
-            if closed { rs[0] } else { rs[n - 1] }
+            if closed && n > 2 { rs[1] } else { rs[n - 1] }
         } else {
             rs[i + 1]
         };
@@ -221,7 +221,7 @@ pub fn generate_satin(pat: &mut Pattern, pts: &[Point], closed: bool, params: &S
     }
 
     let mut last_p = first_p;
-    for i in 0..n {
+    for i in 1..n {
         let side = if i % 2 == 0 { half_w } else { -half_w };
         let q = Point::new(rs[i].x + normals[i].x * side, rs[i].y + normals[i].y * side);
         push_pt(pat, q, StitchCmd::Stitch);
@@ -237,6 +237,30 @@ pub fn generate_satin(pat: &mut Pattern, pts: &[Point], closed: bool, params: &S
 
 fn rotate_pt(p: Point, cos_a: f64, sin_a: f64) -> Point {
     Point::new(p.x * cos_a - p.y * sin_a, p.x * sin_a + p.y * cos_a)
+}
+
+/// Checks whether a short step between adjacent scanline rows stays inside the
+/// even-odd filled region (prevents travel stitches from cutting across narrow holes).
+fn travel_stays_inside(rings: &[Vec<Point>], a: Point, b: Point) -> bool {
+    let mid = Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let mut inside = false;
+    for ring in rings {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let p0 = ring[i];
+            let p1 = ring[(i + 1) % n];
+            if (p0.y > mid.y) != (p1.y > mid.y) {
+                let x_int = p0.x + (mid.y - p0.y) * (p1.x - p0.x) / (p1.y - p0.y);
+                if mid.x < x_int {
+                    inside = !inside;
+                }
+            }
+        }
+    }
+    inside
 }
 
 /// Computes horizontal scanline fill spans `(x0, x1)` for a set of closed rings
@@ -332,13 +356,13 @@ fn emit_tatami_pass(
     let mut last_dir = Point::new(1.0, 0.0);
 
     loop {
-        // Find next unused span: prefer nearest on adjacent row, else first unused overall.
+        // Find next unused span: prefer nearest on adjacent row without crossing holes.
         let mut pick: Option<(usize, usize, bool)> = None; // (row, span_idx, reverse)
         if let Some(cp) = cur_rot {
             let mut best_d = jump_thresh;
             for r in 0..rows.len() {
                 let ry = rows[r].0;
-                if (ry - cp.y).abs() > rstep * 1.6 {
+                if (ry - cp.y).abs() > rstep * 1.6 || (ry - cp.y).abs() < 1e-3 {
                     continue;
                 }
                 for (si, &(x0, x1)) in rows[r].1.iter().enumerate() {
@@ -347,11 +371,11 @@ fn emit_tatami_pass(
                     }
                     let d0 = dist(cp, Point::new(x0, ry));
                     let d1 = dist(cp, Point::new(x1, ry));
-                    if d0 < best_d {
+                    if d0 < best_d && travel_stays_inside(&rotated, cp, Point::new(x0, ry)) {
                         best_d = d0;
                         pick = Some((r, si, false));
                     }
-                    if d1 < best_d {
+                    if d1 < best_d && travel_stays_inside(&rotated, cp, Point::new(x1, ry)) {
                         best_d = d1;
                         pick = Some((r, si, true));
                     }

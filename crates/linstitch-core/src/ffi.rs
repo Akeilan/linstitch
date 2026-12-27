@@ -444,7 +444,9 @@ pub extern "C" fn ls_gen_tatami(
     }
     let pat = unsafe { &mut *ptr };
     let lens = unsafe { std::slice::from_raw_parts(ring_lens, ring_count) };
-    let total: usize = lens.iter().sum();
+    let Some(total) = lens.iter().try_fold(0usize, |acc, &rl| acc.checked_add(rl)) else {
+        return;
+    };
     let all = unsafe { read_points(xs, ys, total) };
     let mut rings = Vec::with_capacity(ring_count);
     let mut off = 0usize;

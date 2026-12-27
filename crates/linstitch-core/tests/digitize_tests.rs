@@ -89,3 +89,39 @@ fn basting_box_frames_design() {
     assert_eq!(b.bounds().width(), 500);
     assert_eq!(b.bounds().height(), 400);
 }
+
+#[test]
+fn tatami_does_not_jump_across_narrow_hole() {
+    let outer = rect(-100.0, -100.0, 100.0, 100.0);
+    let narrow_hole = rect(-12.0, -60.0, 12.0, 60.0); // 2.4 mm wide (< jump_thresh 4.5 mm)
+    let mut p = Pattern::new("slit");
+    let sp = StitchParams {
+        angle_deg: 0.0,
+        row_spacing: 5.0,
+        stitch_len: 30.0,
+        pull_comp: 0.0,
+        underlay: false,
+        lock_stitches: false,
+        ..Default::default()
+    };
+    generate_tatami(&mut p, &[outer, narrow_hole], &sp);
+    // Check no Stitch->Stitch segment crosses x=0 inside the hole's Y band.
+    let mut prev: Option<(i32, i32)> = None;
+    let mut crossings = 0;
+    for s in &p.stitches {
+        match s.command() {
+            StitchCmd::Stitch => {
+                if let Some((px, py)) = prev {
+                    let crosses_x0 = (px < -10 && s.x > 10) || (px > 10 && s.x < -10);
+                    let in_y = py.abs() < 55 && s.y.abs() < 55;
+                    if crosses_x0 && in_y {
+                        crossings += 1;
+                    }
+                }
+                prev = Some((s.x, s.y));
+            }
+            _ => prev = None,
+        }
+    }
+    assert_eq!(crossings, 0, "found {} stitch segments crossing narrow hole!", crossings);
+}

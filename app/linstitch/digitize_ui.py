@@ -155,7 +155,10 @@ class DigitizeDialog(Gtk.Dialog):
         )
         stroke_mode = int(self.stroke_combo.get_active_id() or "2")
         add_outline = self.chk_outline.get_active()
-        return regions_to_layers(regions, params, stroke_mode, add_outline)
+        layers = regions_to_layers(regions, params, stroke_mode, add_outline)
+        if not layers:
+            raise ValueError("Shapes were too small to generate stitches at that target width.")
+        return layers
 
 
 def regions_to_layers(
