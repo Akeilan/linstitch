@@ -129,25 +129,39 @@ fn line_intersect(p1: Point, d1: Point, p2: Point, d2: Point) -> Option<Point> {
     Some(Point::new(p1.x + t * d1.x, p1.y + t * d1.y))
 }
 
-/// Emits one satin stitch across `(from_pt, to_pt)`, auto-splitting with alternating shift
-/// when wider than `max_split` (9.0 mm).
-fn emit_rung_points(out: &mut Vec<Point>, from_pt: Point, to_pt: Point, row_idx: usize, max_split: f64) {
-    let span = dist(from_pt, to_pt);
-    out.push(from_pt);
-    if span > max_split {
-        let segs = (span / max_split).ceil() as usize;
-        let shift = if row_idx % 2 == 0 { -0.14 } else { 0.14 };
-        for k in 1..segs {
-            let t = (k as f64 / segs as f64 + shift / segs as f64).clamp(0.08, 0.92);
-            out.push(lerp(from_pt, to_pt, t));
-        }
+fn cumulative_arc_len(pts: &[Point], closed: bool) -> Vec<f64> {
+    let mut cum = Vec::with_capacity(pts.len() + if closed { 1 } else { 0 });
+    cum.push(0.0);
+    for i in 1..pts.len() {
+        cum.push(cum[i - 1] + dist(pts[i - 1], pts[i]));
     }
-    out.push(to_pt);
+    if closed && pts.len() >= 2 {
+        cum.push(cum[pts.len() - 1] + dist(pts[pts.len() - 1], pts[0]));
+    }
+    cum
 }
 
-/// Emits a clean two-rail satin stitch stream from paired rail stations `(left[i], right[i])`,
-/// strictly alternating `left <-> right` with adaptive multi-short-stitch fanning whenever
-/// the outer rail advances faster than the inner rail (curves, tapers, mitered corners!).
+fn sample_arc(pts: &[Point], cum: &[f64], s: f64, closed: bool) -> Point {
+    let total = *cum.last().unwrap_or(&0.0);
+    if pts.len() < 2 || total <= 1e-6 {
+        return pts[0];
+    }
+    let st = s.clamp(0.0, total);
+    let mut hi = 1usize;
+    while hi + 1 < cum.len() && cum[hi] < st {
+        hi += 1;
+    }
+    let lo = hi - 1;
+    let seg = (cum[hi] - cum[lo]).max(1e-6);
+    let pa = pts[lo];
+    let pb = if closed && hi == pts.len() { pts[0] } else { pts[hi] };
+    lerp(pa, pb, ((st - cum[lo]) / seg).clamp(0.0, 1.0))
+}
+
+/// Emits a **true continuous zigzag satin** (`L(0) -> R(d) -> L(2d) -> R(3d) -> ...`)
+/// strictly interpolated by continuous arc length so `satin_density` matches exact
+/// millimeter pass-to-pass spacing with zero station quantization and zero double-punched
+/// edge side-steps. Includes adaptive short-stitch curve compensation on the inner rail.
 fn emit_two_rail_stations(
     pat: &mut Pattern,
     left: &[Point],
@@ -163,65 +177,78 @@ fn emit_two_rail_stations(
     let density = params.satin_density.max(2.2);
     let max_split = 90.0; // 9.0 mm auto-split for snag safety
 
-    let mut cover: Vec<Point> = Vec::with_capacity(n * 3);
-    let mut prev_l = left[0];
-    let mut prev_r = right[0];
-    let mut last_full_l = left[0];
-    let mut last_full_r = right[0];
-    let mut at_left = false;
-    let mut rung_idx = 0usize;
+    let cum_l = cumulative_arc_len(&left[..n], closed);
+    let cum_r = cumulative_arc_len(&right[..n], closed);
+    let len_l = *cum_l.last().unwrap_or(&0.0);
+    let len_r = *cum_r.last().unwrap_or(&0.0);
+    let max_len = len_l.max(len_r);
+    if max_len < 1.0 {
+        return;
+    }
+
+    // Industry-standard `satin_density = 0.40 mm` is same-rail pitch (matches flat 40 wt
+    // thread width), so each diagonal half-pass advances `density * 0.5` (`0.20 mm`).
+    let half_step = density * 0.5;
+    let n_passes = (max_len / half_step).round().max(2.0) as usize;
+    let mut cover: Vec<Point> = Vec::with_capacity(n_passes + 4);
+    let push_seg = |out: &mut Vec<Point>, a: Point, b: Point, idx: usize| {
+        let span = dist(a, b);
+        if out.is_empty() {
+            out.push(a);
+        }
+        if span > max_split {
+            let segs = (span / max_split).ceil() as usize;
+            let shift = if idx % 2 == 0 { -0.14 } else { 0.14 };
+            for k in 1..segs {
+                let t = (k as f64 / segs as f64 + shift / segs as f64).clamp(0.08, 0.92);
+                out.push(lerp(a, b, t));
+            }
+        }
+        out.push(b);
+    };
+
+    let min_same_side_step = density * 0.55;
+    let mut last_full_sl = 0.0f64;
+    let mut last_full_sr = 0.0f64;
     let mut short_seq = 0usize;
+    let mut prev_pt = sample_arc(&left[..n], &cum_l, 0.0, closed);
+    cover.push(prev_pt);
 
-    emit_rung_points(&mut cover, prev_l, prev_r, rung_idx, max_split);
-    rung_idx += 1;
+    for k in 1..=n_passes {
+        let t = k as f64 / n_passes as f64;
+        let sl = t * len_l;
+        let sr = t * len_r;
+        let pl = sample_arc(&left[..n], &cum_l, sl, closed);
+        let pr = sample_arc(&right[..n], &cum_r, sr, closed);
+        let is_last = k == n_passes;
+        let go_right = k % 2 == 1;
 
-    let end_iter = if closed { n + 1 } else { n };
-    for i in 1..end_iter {
-        let l = left[i % n];
-        let r = right[i % n];
-        let is_last = i + 1 >= end_iter;
-        let dl = dist(prev_l, l);
-        let dr = dist(prev_r, r);
-        if dl.max(dr) < density * 0.85 && !is_last {
-            continue;
-        }
-        let inner_l_adv = dist(last_full_l, l);
-        let inner_r_adv = dist(last_full_r, r);
-
-        if at_left {
-            let need_short = !is_last && dl >= density * 0.85 && inner_r_adv < density * 0.68;
-            let dest = if need_short {
-                let frac = if short_seq % 2 == 0 { 0.50 } else { 0.68 };
+        let target = if go_right {
+            let is_inner = len_r < len_l * 0.72;
+            if !is_last && is_inner && (sr - last_full_sr) < min_same_side_step {
+                let frac = if short_seq % 2 == 0 { 0.68 } else { 0.82 };
                 short_seq += 1;
-                lerp(l, r, frac)
+                lerp(pl, pr, frac)
             } else {
                 short_seq = 0;
-                last_full_r = r;
-                r
-            };
-            emit_rung_points(&mut cover, l, dest, rung_idx, max_split);
-            prev_l = l;
-            prev_r = r;
-            last_full_l = l;
-            at_left = false;
+                last_full_sr = sr;
+                pr
+            }
         } else {
-            let need_short = !is_last && dr >= density * 0.85 && inner_l_adv < density * 0.68;
-            let dest = if need_short {
-                let frac = if short_seq % 2 == 0 { 0.50 } else { 0.68 };
+            let is_inner = len_l < len_r * 0.72;
+            if !is_last && is_inner && (sl - last_full_sl) < min_same_side_step {
+                let frac = if short_seq % 2 == 0 { 0.68 } else { 0.82 };
                 short_seq += 1;
-                lerp(r, l, frac)
+                lerp(pr, pl, frac)
             } else {
                 short_seq = 0;
-                last_full_l = l;
-                l
-            };
-            emit_rung_points(&mut cover, r, dest, rung_idx, max_split);
-            prev_l = l;
-            prev_r = r;
-            last_full_r = r;
-            at_left = true;
-        }
-        rung_idx += 1;
+                last_full_sl = sl;
+                pl
+            }
+        };
+
+        push_seg(&mut cover, prev_pt, target, k);
+        prev_pt = target;
     }
 
     if cover.len() < 3 {
