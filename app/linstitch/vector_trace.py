@@ -285,8 +285,9 @@ def trace_image(
     unique_ids, counts = np.unique(idx_map[idx_map >= 0], return_counts=True)
     order = sorted(zip(unique_ids.tolist(), counts.tolist()), key=lambda t: t[1], reverse=True)
 
-    # Collapse thin anti-aliased fringe clusters into their nearby dominant color
-    # (preserves small contrasting details like the dot on an `i`!).
+    # Collapse thin anti-aliased fringe clusters into their nearby dominant color OR
+    # snap blend pixels lying directly on the RGB segment between two larger colors
+    # (e.g., pink blend along red->white letter edges). Preserves real accent colors!
     if len(order) > 1:
         def _pal_rgb(cid: int) -> Tuple[int, int, int]:
             return (
@@ -295,15 +296,39 @@ def trace_image(
                 int(pal_flat[cid * 3 + 2]) if cid * 3 + 2 < len(pal_flat) else 128,
             )
 
+        def _seg_dist(c: Tuple[int, int, int], a: Tuple[int, int, int], b: Tuple[int, int, int]) -> Tuple[float, float]:
+            abx, aby, abz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+            ab2 = abx * abx + aby * aby + abz * abz
+            if ab2 < 1.0:
+                return (math.sqrt((c[0] - a[0]) ** 2 + (c[1] - a[1]) ** 2 + (c[2] - a[2]) ** 2), 0.0)
+            t = ((c[0] - a[0]) * abx + (c[1] - a[1]) * aby + (c[2] - a[2]) * abz) / ab2
+            t_c = max(0.0, min(1.0, t))
+            px, py, pz = a[0] + t_c * abx, a[1] + t_c * aby, a[2] + t_c * abz
+            return (math.sqrt((c[0] - px) ** 2 + (c[1] - py) ** 2 + (c[2] - pz) ** 2), t_c)
+
         dominant: List[Tuple[int, int, Tuple[int, int, int]]] = []
         for cid, cnt in order:
             rgb_c = _pal_rgb(cid)
             merged_to: Optional[int] = None
+            # 1) Direct near-duplicate of a larger color
             for d_cid, d_cnt, d_rgb in dominant:
                 max_diff = max(abs(rgb_c[k] - d_rgb[k]) for k in range(3))
                 if max_diff <= 34 and cnt < d_cnt * 0.25:
                     merged_to = d_cid
                     break
+            # 2) Anti-aliased blend lying on the line segment between two dominant colors
+            if merged_to is None and len(dominant) >= 2:
+                best_d = 28.0
+                for ia in range(len(dominant)):
+                    cid_a, cnt_a, rgb_a = dominant[ia]
+                    for ib in range(ia + 1, len(dominant)):
+                        cid_b, cnt_b, rgb_b = dominant[ib]
+                        if cnt >= min(cnt_a, cnt_b) * 0.25:
+                            continue
+                        d_line, t = _seg_dist(rgb_c, rgb_a, rgb_b)
+                        if d_line < best_d and 0.05 <= t <= 0.95:
+                            best_d = d_line
+                            merged_to = cid_a if t < 0.5 else cid_b
             if merged_to is not None:
                 idx_map[idx_map == cid] = merged_to
             else:

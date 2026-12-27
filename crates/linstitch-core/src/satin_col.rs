@@ -479,18 +479,18 @@ fn trace_skeleton_branches(g: &Grid, dt: &[f32]) -> Vec<Branch> {
     }
 
     // Prune short raster-corner spurs connected to a junction at only one end.
+    // Keep threshold moderate (0.85 * radius) so short bars like `E`'s middle bar survive!
     let mut kept = Vec::with_capacity(branches.len());
     for b in branches {
         let len: f64 = b.pts.windows(2).map(|w| dist(w[0], w[1])).sum();
         let is_spur = !b.closed && (b.start_at_junction ^ b.end_at_junction);
         if is_spur {
             let jrad = if b.start_at_junction { b.radius_start } else { b.radius_end };
-            // Spurs shorter than ~1.15× the local column radius are usually square-corner artifacts.
-            if len < (jrad * 1.15).max(g.cell * 3.0) {
+            if len < (jrad * 0.85).max(g.cell * 2.5) {
                 continue;
             }
         }
-        if len >= g.cell * 2.0 && b.pts.len() >= 2 {
+        if len >= g.cell * 1.8 && b.pts.len() >= 2 {
             kept.push(b);
         }
     }
@@ -632,7 +632,7 @@ fn extend_branch_ends(b: &Branch, rings: &[Vec<Point>], max_step: f64) -> Vec<Po
     if b.closed || pts.len() < 2 {
         return pts;
     }
-    let extend_one = |end_pt: Point, prev_pt: Point, cap: f64| -> Option<Point> {
+    let extend_one = |end_pt: Point, prev_pt: Point, cap: f64, inset: f64| -> Option<Point> {
         let dx = end_pt.x - prev_pt.x;
         let dy = end_pt.y - prev_pt.y;
         let l = (dx * dx + dy * dy).sqrt();
@@ -641,20 +641,31 @@ fn extend_branch_ends(b: &Branch, rings: &[Vec<Point>], max_step: f64) -> Vec<Po
         }
         let dir = Point::new(dx / l, dy / l);
         let hit = ray_hit_nearest(rings, end_pt, dir)?;
-        let ext = hit.min(cap) - 0.5;
-        if ext > 0.8 {
+        let ext = hit.min(cap) - inset;
+        if ext > 0.25 {
             Some(Point::new(end_pt.x + dir.x * ext, end_pt.y + dir.y * ext))
         } else {
             None
         }
     };
-    let cap_start = if b.start_at_junction { b.radius_start * 0.75 } else { max_step * 1.4 };
-    if let Some(p) = extend_one(pts[0], pts[1], cap_start) {
+    // Junction ends extend ~0.90× local radius so T/Y/L/E bars join solidly without
+    // pushing one arm halfway down the perpendicular stem; open flat stem caps stop cleanly
+    // right at the edge (0.15 inset).
+    let (cap_start, in_start) = if b.start_at_junction {
+        (b.radius_start * 0.90, 0.2)
+    } else {
+        (max_step * 1.6, 0.15)
+    };
+    if let Some(p) = extend_one(pts[0], pts[1], cap_start, in_start) {
         pts.insert(0, p);
     }
     let n = pts.len();
-    let cap_end = if b.end_at_junction { b.radius_end * 0.75 } else { max_step * 1.4 };
-    if let Some(p) = extend_one(pts[n - 1], pts[n - 2], cap_end) {
+    let (cap_end, in_end) = if b.end_at_junction {
+        (b.radius_end * 0.90, 0.2)
+    } else {
+        (max_step * 1.6, 0.15)
+    };
+    if let Some(p) = extend_one(pts[n - 1], pts[n - 2], cap_end, in_end) {
         pts.push(p);
     }
     pts
@@ -717,6 +728,18 @@ pub fn try_generate_medial_satin_fill(
         return false;
     }
 
+    let density = params.satin_density.max(2.2);
+    // Sample nearest Chamfer distance at any world point (in 0.1 mm units).
+    let local_radius = |p: Point| -> f64 {
+        let gx = ((p.x - grid.min_x) / grid.cell).floor() as isize;
+        let gy = ((p.y - grid.min_y) / grid.cell).floor() as isize;
+        if gx >= 0 && gy >= 0 && (gx as usize) < grid.w && (gy as usize) < grid.h {
+            (dt[gy as usize * grid.w + gx as usize] as f64 * grid.cell).max(density)
+        } else {
+            max_radius
+        }
+    };
+
     // Order branches longest-first for tidy sewing.
     branches.sort_by(|a, b| {
         let la: f64 = a.pts.windows(2).map(|w| dist(w[0], w[1])).sum();
@@ -724,7 +747,6 @@ pub fn try_generate_medial_satin_fill(
         lb.partial_cmp(&la).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let density = params.satin_density.max(2.2);
     let pull_half = (params.pull_comp * 0.5).max(0.0);
     let max_split = 90.0; // 9.0 mm auto-split for snag safety
     let sample_step = (density * 0.45).max(1.2); // fine stations so curves fan densely
@@ -765,8 +787,10 @@ pub fn try_generate_medial_satin_fill(
             }
             let nx = -ty / tl;
             let ny = tx / tl;
-            let d_pos = ray_hit_nearest(rings, c, Point::new(nx, ny)).unwrap_or(0.0).min(max_ray);
-            let d_neg = ray_hit_nearest(rings, c, Point::new(-nx, -ny)).unwrap_or(0.0).min(max_ray);
+            let loc_r = local_radius(c);
+            let ray_cap = (loc_r * 1.65).max(density * 2.2).min(max_ray);
+            let d_pos = ray_hit_nearest(rings, c, Point::new(nx, ny)).unwrap_or(0.0).min(ray_cap);
+            let d_neg = ray_hit_nearest(rings, c, Point::new(-nx, -ny)).unwrap_or(0.0).min(ray_cap);
             if d_pos + d_neg < 1.5 {
                 continue;
             }
@@ -779,17 +803,21 @@ pub fn try_generate_medial_satin_fill(
             continue;
         }
 
-        // Build perpendicular satin path with **short-stitch curve/corner compensation**:
-        // strictly alternate `left <-> right` every step so stitches never cross diagonally.
-        // When rounding a bend where the outer arc advances >= density while the inner edge
-        // barely advances (< 0.50 * density), tuck the inner turnaround to ~58% across so
-        // the outside curve stays lush and glossy without piling thread on the inside!
-        let mut cover: Vec<Point> = Vec::with_capacity(stations.len() * 3);
+        // Build perpendicular satin path with **adaptive multi-short-stitch corner/curve fanning**:
+        // - Always step smoothly along the OUTER edge at ~`density` spacing so outer corners
+        //   and curves stay 100% solid with zero gaps.
+        // - Track accumulated inner-edge travel `inner_acc`; only drop a stitch all the way into
+        //   the inner edge once it advances >= `density * 0.68`. Until then, tuck short stitches
+        //   alternating at `50%` / `68%` from the outer edge—filling sharp 90° corners (`L`, `E`)
+        //   and tight curves (`O`, `Y`) seamlessly without piling thread on the inside!
+        let mut cover: Vec<Point> = Vec::with_capacity(stations.len() * 4);
         let mut prev_l = stations[0].1;
         let mut prev_r = stations[0].2;
         let mut at_left = false; // rung 0 goes L0 -> R0, ending on right
         let mut rung_idx = 0usize;
-        let mut last_was_short = false;
+        let mut short_seq = 0usize;
+        let mut last_full_l = stations[0].1;
+        let mut last_full_r = stations[0].2;
 
         emit_rung_points(&mut cover, prev_l, prev_r, rung_idx, max_split);
         rung_idx += 1;
@@ -800,38 +828,48 @@ pub fn try_generate_medial_satin_fill(
             let dl = dist(prev_l, l);
             let dr = dist(prev_r, r);
             let d_max = dl.max(dr);
-            let d_min = dl.min(dr);
+            let is_last = s_i + 1 >= end_iter;
 
-            if d_max < density * 0.92 && s_i + 1 < end_iter {
+            if d_max < density * 0.85 && !is_last {
                 continue;
             }
 
-            let is_curve_short = d_min < density * 0.50 && d_max >= density * 0.92 && !last_was_short;
+            let inner_l_adv = dist(last_full_l, l);
+            let inner_r_adv = dist(last_full_r, r);
+
             if at_left {
                 // Currently at LEFT; next destination is RIGHT.
-                let dest = if is_curve_short && dl > dr {
-                    last_was_short = true;
-                    lerp(l, r, 0.58)
+                let need_short = !is_last && dl >= density * 0.85 && inner_r_adv < density * 0.68;
+                let dest = if need_short {
+                    let frac = if short_seq % 2 == 0 { 0.50 } else { 0.68 };
+                    short_seq += 1;
+                    lerp(l, r, frac)
                 } else {
-                    last_was_short = false;
-                    prev_r = r;
+                    short_seq = 0;
+                    last_full_r = r;
                     r
                 };
-                prev_l = l;
                 emit_rung_points(&mut cover, l, dest, rung_idx, max_split);
+                prev_l = l;
+                prev_r = r;
+                last_full_l = l;
                 at_left = false;
             } else {
                 // Currently at RIGHT; next destination is LEFT.
-                let dest = if is_curve_short && dr > dl {
-                    last_was_short = true;
-                    lerp(r, l, 0.58)
+                let need_short = !is_last && dr >= density * 0.85 && inner_l_adv < density * 0.68;
+                let dest = if need_short {
+                    let frac = if short_seq % 2 == 0 { 0.50 } else { 0.68 };
+                    short_seq += 1;
+                    lerp(r, l, frac)
                 } else {
-                    last_was_short = false;
-                    prev_l = l;
+                    short_seq = 0;
+                    last_full_l = l;
                     l
                 };
-                prev_r = r;
                 emit_rung_points(&mut cover, r, dest, rung_idx, max_split);
+                prev_l = l;
+                prev_r = r;
+                last_full_r = r;
                 at_left = true;
             }
             rung_idx += 1;
