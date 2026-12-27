@@ -1,0 +1,986 @@
+"""Main GTK3 window for LinStitch Essentials embroidery studio."""
+
+import os
+from typing import List, Optional, Tuple
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+from . import VERSION
+from .canvas import HoopCanvas
+from .core import CMD_COLOR_CHANGE, CMD_STITCH, PatternHandle, Thread
+from .hoops import DEFAULT_HOOP_ID, HOOPS, hoop_by_id
+from .project import DesignLayer, load_project, save_project
+
+EMBROIDERY_EXTS = ("*.dst", "*.pes", "*.pec", "*.jef", "*.exp", "*.vp3", "*.DST", "*.PES", "*.JEF", "*.EXP", "*.VP3")
+
+DARK_CSS = b"""
+window, .studio-bg {
+    background-color: #1c1f24;
+    color: #e4e7ec;
+}
+.panel-box {
+    background-color: #23272e;
+    border-color: #323842;
+}
+.card {
+    background-color: #282d36;
+    border: 1px solid #353b45;
+    border-radius: 6px;
+    padding: 8px;
+}
+list, list row {
+    background-color: #1e2228;
+    color: #e4e7ec;
+}
+list row:selected {
+    background-color: #275852;
+    color: #f4f7f6;
+}
+button, combobox button {
+    background-image: none;
+    background-color: #303640;
+    color: #e6ebf2;
+    border: 1px solid #414856;
+    border-radius: 4px;
+    padding: 4px 8px;
+}
+button:hover, combobox button:hover {
+    background-color: #3a414d;
+}
+button:checked {
+    background-color: #256f63;
+    border-color: #3ab39c;
+    color: #ffffff;
+}
+entry, spinbutton entry {
+    background-color: #1b1e24;
+    color: #e6ebf2;
+    border: 1px solid #414856;
+}
+.section-title {
+    font-weight: bold;
+    color: #79d2bd;
+    font-size: 11px;
+}
+.fit-ok {
+    color: #6ee7a0;
+    font-weight: bold;
+}
+.fit-warn {
+    color: #ff7b72;
+    font-weight: bold;
+}
+"""
+
+
+class LinStitchWindow(Gtk.Window):
+    def __init__(self, initial_files: Optional[List[str]] = None):
+        super().__init__(title=f"LinStitch {VERSION}")
+        self.set_default_size(1340, 820)
+        self.connect("destroy", Gtk.main_quit)
+        self._apply_css()
+
+        self.hoop_id: str = DEFAULT_HOOP_ID
+        self.layers: List[DesignLayer] = []
+        self.selected_idx: int = -1
+        self.project_path: Optional[str] = None
+        self._undo_stack: List[Tuple[str, List[DesignLayer], int]] = []
+        self._redo_stack: List[Tuple[str, List[DesignLayer], int]] = []
+        self._sim_timer: Optional[int] = None
+        self._sim_playing: bool = False
+        self._updating_ui: bool = False
+
+        self._build_ui()
+        self.connect("key-press-event", self._on_key_press)
+
+        if initial_files:
+            for path in initial_files:
+                self._load_any(path, merge=bool(self.layers))
+        if not self.layers:
+            self._add_sample(1)  # Solarpunk Leaf welcome design
+
+        GLib.idle_add(self.canvas.fit_hoop)
+
+    def _apply_css(self) -> None:
+        settings = Gtk.Settings.get_default()
+        if settings:
+            settings.set_property("gtk-application-prefer-dark-theme", True)
+        prov = Gtk.CssProvider()
+        prov.load_from_data(DARK_CSS)
+        screen = Gdk.Screen.get_default()
+        if screen:
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def _snapshot(self) -> Tuple[str, List[DesignLayer], int]:
+        return (self.hoop_id, [l.clone() for l in self.layers], self.selected_idx)
+
+    def _push_undo(self) -> None:
+        self._undo_stack.append(self._snapshot())
+        if len(self._undo_stack) > 40:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def _restore(self, snap: Tuple[str, List[DesignLayer], int]) -> None:
+        self.hoop_id, self.layers, self.selected_idx = snap
+        self.canvas.hoop = hoop_by_id(self.hoop_id)
+        self.canvas.layers = self.layers
+        self.canvas.selected_idx = self.selected_idx
+        self._sync_hoop_combo()
+        self._refresh_all()
+
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        root.get_style_context().add_class("studio-bg")
+        self.add(root)
+
+        # Toolbar
+        tb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        tb.set_border_width(6)
+        tb.get_style_context().add_class("panel-box")
+        root.pack_start(tb, False, False, 0)
+
+        def btn(label: str, tip: str, cb) -> Gtk.Button:
+            b = Gtk.Button(label=label)
+            b.set_tooltip_text(tip)
+            b.connect("clicked", lambda *_: cb())
+            tb.pack_start(b, False, False, 0)
+            return b
+
+        btn("New", "Clear hoop and start a new project", self._new_project)
+        btn("Open", "Open project (.linstitch) or embroidery file", lambda: self._open_dialog(merge=False))
+        btn("Merge", "Add another design into the hoop", lambda: self._open_dialog(merge=True))
+        btn("Save", "Save native .linstitch project", self._save_project)
+        btn("Export", "Export to DST, PES, JEF, EXP, or VP3", self._export_dialog)
+
+        tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+        btn("Undo", "Undo (Ctrl+Z)", self._undo)
+        btn("Redo", "Redo (Ctrl+Y)", self._redo)
+
+        tb.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 4)
+        tb.pack_start(Gtk.Label(label="Hoop:"), False, False, 2)
+        self.hoop_combo = Gtk.ComboBoxText()
+        for h in HOOPS:
+            self.hoop_combo.append(h.id, h.name)
+        self.hoop_combo.set_active_id(self.hoop_id)
+        self.hoop_combo.connect("changed", self._on_hoop_changed)
+        tb.pack_start(self.hoop_combo, False, False, 0)
+        btn("Fit", "Fit hoop in view (F)", lambda: self.canvas.fit_hoop())
+
+        self.toggle_3d = Gtk.ToggleButton(label="3D")
+        self.toggle_3d.set_active(True)
+        self.toggle_3d.set_tooltip_text("Realistic 3D shaded stitch preview")
+        self.toggle_3d.connect("toggled", self._on_view_toggled)
+        tb.pack_end(self.toggle_3d, False, False, 0)
+
+        self.toggle_jumps = Gtk.ToggleButton(label="Jumps")
+        self.toggle_jumps.set_active(True)
+        self.toggle_jumps.set_tooltip_text("Show jump stitches and trims")
+        self.toggle_jumps.connect("toggled", self._on_view_toggled)
+        tb.pack_end(self.toggle_jumps, False, False, 0)
+
+        self.toggle_grid = Gtk.ToggleButton(label="Grid")
+        self.toggle_grid.set_active(True)
+        self.toggle_grid.connect("toggled", self._on_view_toggled)
+        tb.pack_end(self.toggle_grid, False, False, 0)
+
+        # Main 3-column workspace
+        mid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        root.pack_start(mid, True, True, 0)
+
+        # Left sidebar: Objects & Thread Colors
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        left.set_size_request(255, -1)
+        left.set_border_width(8)
+        left.get_style_context().add_class("panel-box")
+        mid.pack_start(left, False, False, 0)
+
+        lbl_obj = Gtk.Label(label="DESIGN OBJECTS", xalign=0)
+        lbl_obj.get_style_context().add_class("section-title")
+        left.pack_start(lbl_obj, False, False, 0)
+
+        self.layer_box = Gtk.ListBox()
+        self.layer_box.set_selection_mode(Gtk.SelectionMode.SINGLE)
+        self.layer_box.connect("row-selected", self._on_layer_row_selected)
+        sc_layers = Gtk.ScrolledWindow()
+        sc_layers.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc_layers.set_min_content_height(150)
+        sc_layers.add(self.layer_box)
+        left.pack_start(sc_layers, True, True, 0)
+
+        lbtn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        for txt, cb in (
+            ("+Leaf", lambda: self._add_sample(1)),
+            ("+Star", lambda: self._add_sample(0)),
+            ("Dup", self._dup_layer),
+            ("Del", self._del_layer),
+        ):
+            b = Gtk.Button(label=txt)
+            b.connect("clicked", lambda *_, f=cb: f())
+            lbtn_row.pack_start(b, True, True, 0)
+        left.pack_start(lbtn_row, False, False, 0)
+
+        lbl_col = Gtk.Label(label="THREAD PALETTE", xalign=0)
+        lbl_col.get_style_context().add_class("section-title")
+        lbl_col.set_margin_top(6)
+        left.pack_start(lbl_col, False, False, 0)
+
+        self.thread_box = Gtk.ListBox()
+        self.thread_box.set_selection_mode(Gtk.SelectionMode.NONE)
+        sc_threads = Gtk.ScrolledWindow()
+        sc_threads.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc_threads.set_min_content_height(180)
+        sc_threads.add(self.thread_box)
+        left.pack_start(sc_threads, True, True, 0)
+
+        # Center: Hoop Canvas + Simulator Bar
+        center = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        mid.pack_start(center, True, True, 0)
+
+        self.canvas = HoopCanvas(self._on_canvas_transform, self._on_canvas_select)
+        self.canvas.hoop = hoop_by_id(self.hoop_id)
+        self.canvas.layers = self.layers
+        center.pack_start(self.canvas, True, True, 0)
+
+        # Simulator bar
+        sim = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        sim.set_border_width(6)
+        sim.get_style_context().add_class("panel-box")
+        center.pack_start(sim, False, False, 0)
+
+        sim_lbl = Gtk.Label(label="Simulator:")
+        sim_lbl.get_style_context().add_class("section-title")
+        sim.pack_start(sim_lbl, False, False, 2)
+
+        b_rw = Gtk.Button(label="|◀")
+        b_rw.set_tooltip_text("Rewind to stitch 0")
+        b_rw.connect("clicked", lambda *_: self._sim_reset())
+        sim.pack_start(b_rw, False, False, 0)
+
+        self.sim_play_btn = Gtk.Button(label="▶ Play")
+        self.sim_play_btn.connect("clicked", lambda *_: self._sim_toggle())
+        sim.pack_start(self.sim_play_btn, False, False, 0)
+
+        b_end = Gtk.Button(label="All")
+        b_end.set_tooltip_text("Show full design")
+        b_end.connect("clicked", lambda *_: self._sim_show_all())
+        sim.pack_start(b_end, False, False, 0)
+
+        self.sim_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.sim_scale.set_draw_value(False)
+        self.sim_scale.connect("value-changed", self._on_sim_scrub)
+        sim.pack_start(self.sim_scale, True, True, 4)
+
+        self.sim_readout = Gtk.Label(label="All stitches")
+        self.sim_readout.set_size_request(110, -1)
+        sim.pack_start(self.sim_readout, False, False, 2)
+
+        sim.pack_start(Gtk.Label(label="Speed:"), False, False, 2)
+        self.sim_speed = Gtk.SpinButton.new_with_range(20, 4000, 50)
+        self.sim_speed.set_value(450)
+        sim.pack_start(self.sim_speed, False, False, 0)
+
+        # Right sidebar: Properties, Transform, Recalc, Stats
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        right.set_size_request(265, -1)
+        right.set_border_width(8)
+        right.get_style_context().add_class("panel-box")
+        mid.pack_start(right, False, False, 0)
+
+        # Transform Card
+        t_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        t_card.get_style_context().add_class("card")
+        right.pack_start(t_card, False, False, 0)
+        t_hdr = Gtk.Label(label="SIZE & TRANSFORM", xalign=0)
+        t_hdr.get_style_context().add_class("section-title")
+        t_card.pack_start(t_hdr, False, False, 0)
+
+        grid = Gtk.Grid(column_spacing=6, row_spacing=5)
+        t_card.pack_start(grid, False, False, 0)
+
+        self.spin_w = Gtk.SpinButton.new_with_range(1.0, 500.0, 0.5)
+        self.spin_w.set_digits(1)
+        self.spin_h = Gtk.SpinButton.new_with_range(1.0, 500.0, 0.5)
+        self.spin_h.set_digits(1)
+        self.spin_w.connect("value-changed", lambda *_: self._sync_aspect("w"))
+        self.spin_h.connect("value-changed", lambda *_: self._sync_aspect("h"))
+        grid.attach(Gtk.Label(label="Width (mm):", xalign=0), 0, 0, 1, 1)
+        grid.attach(self.spin_w, 1, 0, 1, 1)
+        grid.attach(Gtk.Label(label="Height (mm):", xalign=0), 0, 1, 1, 1)
+        grid.attach(self.spin_h, 1, 1, 1, 1)
+
+        self.chk_lock = Gtk.CheckButton(label="Lock aspect ratio")
+        self.chk_lock.set_active(True)
+        t_card.pack_start(self.chk_lock, False, False, 0)
+
+        self.chk_recalc = Gtk.CheckButton(label="Recalculate stitches on resize")
+        self.chk_recalc.set_active(True)
+        t_card.pack_start(self.chk_recalc, False, False, 0)
+
+        len_grid = Gtk.Grid(column_spacing=6, row_spacing=4)
+        self.spin_min = Gtk.SpinButton.new_with_range(0.2, 3.0, 0.1)
+        self.spin_min.set_digits(1)
+        self.spin_min.set_value(0.5)
+        self.spin_max = Gtk.SpinButton.new_with_range(2.0, 12.0, 0.5)
+        self.spin_max.set_digits(1)
+        self.spin_max.set_value(7.0)
+        len_grid.attach(Gtk.Label(label="Min (mm):", xalign=0), 0, 0, 1, 1)
+        len_grid.attach(self.spin_min, 1, 0, 1, 1)
+        len_grid.attach(Gtk.Label(label="Max (mm):", xalign=0), 0, 1, 1, 1)
+        len_grid.attach(self.spin_max, 1, 1, 1, 1)
+        t_card.pack_start(len_grid, False, False, 0)
+
+        b_scale = Gtk.Button(label="Apply Resize")
+        b_scale.connect("clicked", lambda *_: self._apply_resize())
+        t_card.pack_start(b_scale, False, False, 0)
+
+        rot_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        for txt, cb in (
+            ("↺90°", lambda: self._rotate(-90)),
+            ("↻90°", lambda: self._rotate(90)),
+            ("Flip H", self._flip_h),
+            ("Flip V", self._flip_v),
+        ):
+            b = Gtk.Button(label=txt)
+            b.connect("clicked", lambda *_, f=cb: f())
+            rot_row.pack_start(b, True, True, 0)
+        t_card.pack_start(rot_row, False, False, 0)
+
+        b_ctr = Gtk.Button(label="Center in Hoop")
+        b_ctr.connect("clicked", lambda *_: self._center_selected())
+        t_card.pack_start(b_ctr, False, False, 0)
+
+        # Optimize Card
+        o_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        o_card.get_style_context().add_class("card")
+        right.pack_start(o_card, False, False, 0)
+        o_hdr = Gtk.Label(label="OPTIMIZE", xalign=0)
+        o_hdr.get_style_context().add_class("section-title")
+        o_card.pack_start(o_hdr, False, False, 0)
+
+        b_sort = Gtk.Button(label="Safe Color Sort (Selected)")
+        b_sort.set_tooltip_text("Merge matching non-overlapping thread blocks")
+        b_sort.connect("clicked", lambda *_: self._color_sort())
+        o_card.pack_start(b_sort, False, False, 0)
+
+        b_zero = Gtk.Button(label="Remove Zero-Length Stitches")
+        b_zero.connect("clicked", lambda *_: self._remove_zero())
+        o_card.pack_start(b_zero, False, False, 0)
+
+        b_merge = Gtk.Button(label="Flatten All Layers")
+        b_merge.set_tooltip_text("Combine all visible layers into one stitch file")
+        b_merge.connect("clicked", lambda *_: self._flatten_layers())
+        o_card.pack_start(b_merge, False, False, 0)
+
+        # Stats Card
+        s_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        s_card.get_style_context().add_class("card")
+        right.pack_start(s_card, False, False, 0)
+        s_hdr = Gtk.Label(label="STITCH SUMMARY", xalign=0)
+        s_hdr.get_style_context().add_class("section-title")
+        s_card.pack_start(s_hdr, False, False, 0)
+
+        self.stats_lbl = Gtk.Label(label="—", xalign=0)
+        self.stats_lbl.set_line_wrap(True)
+        s_card.pack_start(self.stats_lbl, False, False, 0)
+
+        self.fit_lbl = Gtk.Label(label="", xalign=0)
+        s_card.pack_start(self.fit_lbl, False, False, 0)
+
+        # Status bar
+        self.status_lbl = Gtk.Label(label="Ready — LinStitch clean-room studio (v0.1)", xalign=0)
+        self.status_lbl.set_margin_start(10)
+        self.status_lbl.set_margin_end(10)
+        self.status_lbl.set_margin_top(3)
+        self.status_lbl.set_margin_bottom(4)
+        root.pack_start(self.status_lbl, False, False, 0)
+
+    def _status(self, msg: str) -> None:
+        self.status_lbl.set_text(msg)
+
+    def _current(self) -> Optional[DesignLayer]:
+        if 0 <= self.selected_idx < len(self.layers):
+            return self.layers[self.selected_idx]
+        return None
+
+    def _total_visible_stitches(self) -> int:
+        return sum(l.pattern.stats().stitch_count for l in self.layers if l.visible)
+
+    def _combined_pattern(self) -> PatternHandle:
+        vis = [l for l in self.layers if l.visible]
+        if not vis:
+            return PatternHandle.new("Empty")
+        out = vis[0].pattern.clone()
+        for layer in vis[1:]:
+            out.merge(layer.pattern)
+        return out
+
+    def _refresh_all(self) -> None:
+        self._refresh_layers()
+        self._refresh_threads()
+        self._refresh_inspector()
+        self._refresh_sim_bounds()
+        self.canvas.layers = self.layers
+        self.canvas.selected_idx = self.selected_idx
+        self.canvas.queue_draw()
+
+    def _refresh_layers(self) -> None:
+        self._updating_ui = True
+        for row in self.layer_box.get_children():
+            self.layer_box.remove(row)
+        for i, layer in enumerate(self.layers):
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            hb.set_border_width(3)
+            chk = Gtk.CheckButton()
+            chk.set_active(layer.visible)
+            chk.connect("toggled", self._on_layer_vis, i)
+            hb.pack_start(chk, False, False, 0)
+            st = layer.pattern.stats()
+            lbl = Gtk.Label(label=f"{layer.name} ({st.stitch_count:,})", xalign=0)
+            lbl.set_ellipsize(3)
+            hb.pack_start(lbl, True, True, 0)
+            self.layer_box.add(hb)
+        self.layer_box.show_all()
+        if 0 <= self.selected_idx < len(self.layers):
+            row = self.layer_box.get_row_at_index(self.selected_idx)
+            if row:
+                self.layer_box.select_row(row)
+        self._updating_ui = False
+
+    def _refresh_threads(self) -> None:
+        for row in self.thread_box.get_children():
+            self.thread_box.remove(row)
+        cur = self._current()
+        if not cur:
+            self.thread_box.show_all()
+            return
+        threads = cur.pattern.threads()
+        counts = [0] * max(len(threads), 1)
+        idx = 0
+        for _x, _y, cmd in cur.pattern.stitches():
+            if cmd == CMD_COLOR_CHANGE:
+                idx += 1
+                while len(counts) <= idx:
+                    counts.append(0)
+            elif cmd == CMD_STITCH:
+                counts[idx] += 1
+
+        for i, t in enumerate(threads):
+            hb = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            hb.set_border_width(2)
+            sw = Gtk.ColorButton.new_with_rgba(Gdk.RGBA(t.r / 255.0, t.g / 255.0, t.b / 255.0, 1.0))
+            sw.set_title(f"Thread Color #{i + 1}")
+            sw.connect("color-set", self._on_thread_color_set, i)
+            hb.pack_start(sw, False, False, 0)
+            nm = t.name or t.hex
+            cnt = counts[i] if i < len(counts) else 0
+            lbl = Gtk.Label(label=f"#{i + 1} {nm}\n{cnt:,} st · {t.brand}", xalign=0)
+            hb.pack_start(lbl, True, True, 0)
+            self.thread_box.add(hb)
+        self.thread_box.show_all()
+
+    def _refresh_inspector(self) -> None:
+        self._updating_ui = True
+        cur = self._current()
+        if cur:
+            st = cur.pattern.stats()
+            self.spin_w.set_value(max(1.0, st.width_mm))
+            self.spin_h.set_value(max(1.0, st.height_mm))
+        self._updating_ui = False
+
+        # Total visible stats
+        tot_st = tot_j = tot_tr = tot_blk = 0
+        tot_sec = 0.0
+        min_x = min_y = 10**9
+        max_x = max_y = -(10**9)
+        for l in self.layers:
+            if not l.visible:
+                continue
+            s = l.pattern.stats()
+            tot_st += s.stitch_count
+            tot_j += s.jump_count
+            tot_tr += s.trim_count
+            tot_blk += s.color_blocks
+            tot_sec += s.est_seconds
+            if s.stitch_count > 0:
+                min_x = min(min_x, s.min_x)
+                min_y = min(min_y, s.min_y)
+                max_x = max(max_x, s.max_x)
+                max_y = max(max_y, s.max_y)
+        if tot_st == 0:
+            self.stats_lbl.set_text("No visible stitches")
+            self.fit_lbl.set_text("")
+            return
+        w_mm = (max_x - min_x) / 10.0
+        h_mm = (max_y - min_y) / 10.0
+        mins = int(tot_sec // 60)
+        secs = int(tot_sec % 60)
+        self.stats_lbl.set_text(
+            f"Stitches: {tot_st:,}\n"
+            f"Colors: {tot_blk}   Jumps: {tot_j}   Trims: {tot_tr}\n"
+            f"Size: {w_mm:.1f} × {h_mm:.1f} mm  ({w_mm/25.4:.2f} × {h_mm/25.4:.2f}\")\n"
+            f"Est. sew time (@650 SPM): {mins}m {secs:02d}s"
+        )
+        hoop = hoop_by_id(self.hoop_id)
+        hw, hh = hoop.width_mm * 0.5, hoop.height_mm * 0.5
+        over = max(0.0, -min_x / 10.0 - hw, max_x / 10.0 - hw, -min_y / 10.0 - hh, max_y / 10.0 - hh)
+        ctx = self.fit_lbl.get_style_context()
+        ctx.remove_class("fit-ok")
+        ctx.remove_class("fit-warn")
+        if over > 0.05:
+            self.fit_lbl.set_text(f"Outside hoop by {over:.1f} mm")
+            ctx.add_class("fit-warn")
+        else:
+            self.fit_lbl.set_text(f"Fits {hoop.width_mm:.0f} × {hoop.height_mm:.0f} mm hoop")
+            ctx.add_class("fit-ok")
+
+    def _refresh_sim_bounds(self) -> None:
+        total = max(1, self._total_visible_stitches())
+        self._updating_ui = True
+        self.sim_scale.set_range(0, total)
+        if self.canvas.sim_limit is None:
+            self.sim_scale.set_value(total)
+            self.sim_readout.set_text(f"All ({total:,})")
+        else:
+            val = min(self.canvas.sim_limit, total)
+            self.canvas.sim_limit = val
+            self.sim_scale.set_value(val)
+            self.sim_readout.set_text(f"{val:,} / {total:,}")
+        self._updating_ui = False
+
+    def _sync_hoop_combo(self) -> None:
+        self._updating_ui = True
+        self.hoop_combo.set_active_id(self.hoop_id)
+        self._updating_ui = False
+
+    def _on_hoop_changed(self, combo: Gtk.ComboBoxText) -> None:
+        if self._updating_ui:
+            return
+        hid = combo.get_active_id()
+        if hid:
+            self.hoop_id = hid
+            self.canvas.hoop = hoop_by_id(hid)
+            self.canvas.fit_hoop()
+            self._refresh_inspector()
+            self._status(f"Hoop set to {hoop_by_id(hid).name}")
+
+    def _on_view_toggled(self, _btn) -> None:
+        self.canvas.show_3d = self.toggle_3d.get_active()
+        self.canvas.show_jumps = self.toggle_jumps.get_active()
+        self.canvas.show_grid = self.toggle_grid.get_active()
+        self.canvas.queue_draw()
+
+    def _on_layer_row_selected(self, _lb, row) -> None:
+        if self._updating_ui or row is None:
+            return
+        self.selected_idx = row.get_index()
+        self.canvas.selected_idx = self.selected_idx
+        self._refresh_threads()
+        self._refresh_inspector()
+        self.canvas.queue_draw()
+
+    def _on_layer_vis(self, chk: Gtk.CheckButton, idx: int) -> None:
+        if self._updating_ui or idx >= len(self.layers):
+            return
+        self.layers[idx].visible = chk.get_active()
+        self._refresh_inspector()
+        self._refresh_sim_bounds()
+        self.canvas.queue_draw()
+
+    def _on_thread_color_set(self, btn: Gtk.ColorButton, idx: int) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        self._push_undo()
+        rgba = btn.get_rgba()
+        threads = cur.pattern.threads()
+        old = threads[idx] if idx < len(threads) else Thread(0, 0, 0)
+        cur.pattern.set_thread(
+            idx,
+            Thread(
+                r=int(round(rgba.red * 255)),
+                g=int(round(rgba.green * 255)),
+                b=int(round(rgba.blue * 255)),
+                name=old.name or "Custom",
+                brand=old.brand,
+                code=old.code,
+            ),
+        )
+        self._refresh_threads()
+        self.canvas.queue_draw()
+
+    def _on_canvas_select(self, idx: int) -> None:
+        self.selected_idx = idx
+        self._refresh_layers()
+        self._refresh_threads()
+        self._refresh_inspector()
+
+    def _on_canvas_transform(self, phase: str) -> None:
+        if phase == "begin_drag":
+            self._push_undo()
+        elif phase == "end_drag":
+            self._refresh_inspector()
+            self._status("Moved design")
+
+    def _sync_aspect(self, changed: str) -> None:
+        if self._updating_ui or not self.chk_lock.get_active():
+            return
+        cur = self._current()
+        if not cur:
+            return
+        st = cur.pattern.stats()
+        if st.width_mm < 0.1 or st.height_mm < 0.1:
+            return
+        self._updating_ui = True
+        if changed == "w":
+            ratio = self.spin_w.get_value() / st.width_mm
+            self.spin_h.set_value(max(1.0, st.height_mm * ratio))
+        else:
+            ratio = self.spin_h.get_value() / st.height_mm
+            self.spin_w.set_value(max(1.0, st.width_mm * ratio))
+        self._updating_ui = False
+
+    def _apply_resize(self) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        st = cur.pattern.stats()
+        if st.width_mm < 0.1 or st.height_mm < 0.1:
+            return
+        sx = self.spin_w.get_value() / st.width_mm
+        sy = self.spin_h.get_value() / st.height_mm
+        self._push_undo()
+        recalc = self.chk_recalc.get_active()
+        min_u = int(round(self.spin_min.get_value() * 10.0))
+        max_u = int(round(self.spin_max.get_value() * 10.0))
+        cur.pattern.scale(sx, sy, recalc=recalc, min_len=min_u, max_len=max_u)
+        self._refresh_all()
+        new_st = cur.pattern.stats()
+        self._status(
+            f"Resized to {new_st.width_mm:.1f}×{new_st.height_mm:.1f} mm "
+            f"({st.stitch_count:,} → {new_st.stitch_count:,} stitches)"
+        )
+
+    def _rotate(self, deg: float) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        self._push_undo()
+        cur.pattern.rotate(deg)
+        self._refresh_all()
+        self._status(f"Rotated {deg:+.0f}°")
+
+    def _flip_h(self) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        self._push_undo()
+        cur.pattern.flip_h()
+        self._refresh_all()
+        self._status("Flipped horizontally")
+
+    def _flip_v(self) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        self._push_undo()
+        cur.pattern.flip_v()
+        self._refresh_all()
+        self._status("Flipped vertically")
+
+    def _center_selected(self) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        self._push_undo()
+        cur.pattern.center()
+        self._refresh_all()
+        self._status("Centered in hoop")
+
+    def _color_sort(self) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        self._push_undo()
+        saved = cur.pattern.color_sort()
+        self._refresh_all()
+        if saved > 0:
+            self._status(f"Safe color sort merged {saved} redundant color change(s)")
+        else:
+            self._status("No non-overlapping duplicate color blocks to merge")
+
+    def _remove_zero(self) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        self._push_undo()
+        removed = cur.pattern.remove_zero_stitches()
+        self._refresh_all()
+        self._status(f"Removed {removed} zero-length stitch(es)")
+
+    def _flatten_layers(self) -> None:
+        vis = [l for l in self.layers if l.visible]
+        if len(vis) <= 1:
+            return
+        self._push_undo()
+        combined = self._combined_pattern()
+        combined.name = "Combined Design"
+        self.layers = [DesignLayer(name="Combined Design", pattern=combined, visible=True)]
+        self.selected_idx = 0
+        self._refresh_all()
+        self._status(f"Flattened {len(vis)} layers")
+
+    def _add_sample(self, kind: int) -> None:
+        self._push_undo()
+        pat = PatternHandle.sample(kind)
+        if self.layers:
+            offset = (len(self.layers) % 3) * 180
+            pat.translate(offset - 120, 0)
+        self.layers.append(DesignLayer(name=pat.name, pattern=pat, visible=True))
+        self.selected_idx = len(self.layers) - 1
+        self._refresh_all()
+        self._status(f"Added demo design: {pat.name}")
+
+    def _dup_layer(self) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        self._push_undo()
+        copy = cur.clone()
+        copy.name = f"{cur.name} Copy"
+        copy.pattern.translate(100, 100)
+        self.layers.append(copy)
+        self.selected_idx = len(self.layers) - 1
+        self._refresh_all()
+
+    def _del_layer(self) -> None:
+        if not self._current():
+            return
+        self._push_undo()
+        self.layers.pop(self.selected_idx)
+        self.selected_idx = min(self.selected_idx, len(self.layers) - 1)
+        self._refresh_all()
+
+    def _new_project(self) -> None:
+        self._push_undo()
+        self.layers = []
+        self.selected_idx = -1
+        self.project_path = None
+        self.canvas.sim_limit = None
+        self._refresh_all()
+        self._status("New empty hoop")
+
+    def _undo(self) -> None:
+        if not self._undo_stack:
+            return
+        self._redo_stack.append(self._snapshot())
+        self._restore(self._undo_stack.pop())
+        self._status("Undid last action")
+
+    def _redo(self) -> None:
+        if not self._redo_stack:
+            return
+        self._undo_stack.append(self._snapshot())
+        self._restore(self._redo_stack.pop())
+        self._status("Redid action")
+
+    # ---- Simulator ----
+    def _sim_stop(self) -> None:
+        self._sim_playing = False
+        self.sim_play_btn.set_label("▶ Play")
+        if self._sim_timer is not None:
+            GLib.source_remove(self._sim_timer)
+            self._sim_timer = None
+
+    def _sim_reset(self) -> None:
+        self._sim_stop()
+        self.canvas.sim_limit = 0
+        self._refresh_sim_bounds()
+        self.canvas.queue_draw()
+
+    def _sim_show_all(self) -> None:
+        self._sim_stop()
+        self.canvas.sim_limit = None
+        self._refresh_sim_bounds()
+        self.canvas.queue_draw()
+
+    def _sim_toggle(self) -> None:
+        if self._sim_playing:
+            self._sim_stop()
+            return
+        total = self._total_visible_stitches()
+        if total == 0:
+            return
+        if self.canvas.sim_limit is None or self.canvas.sim_limit >= total:
+            self.canvas.sim_limit = 0
+        self._sim_playing = True
+        self.sim_play_btn.set_label("⏸ Pause")
+        self._sim_timer = GLib.timeout_add(33, self._sim_tick)
+
+    def _sim_tick(self) -> bool:
+        if not self._sim_playing:
+            return False
+        total = self._total_visible_stitches()
+        step = max(1, int(self.sim_speed.get_value() * 0.033))
+        nxt = (self.canvas.sim_limit or 0) + step
+        if nxt >= total:
+            self.canvas.sim_limit = total
+            self._refresh_sim_bounds()
+            self.canvas.queue_draw()
+            self._sim_stop()
+            return False
+        self.canvas.sim_limit = nxt
+        self._refresh_sim_bounds()
+        self.canvas.queue_draw()
+        return True
+
+    def _on_sim_scrub(self, scale: Gtk.Scale) -> None:
+        if self._updating_ui:
+            return
+        total = self._total_visible_stitches()
+        val = int(scale.get_value())
+        self.canvas.sim_limit = None if val >= total else val
+        self._refresh_sim_bounds()
+        self.canvas.queue_draw()
+
+    # ---- File I/O ----
+    def _load_any(self, path: str, merge: bool) -> None:
+        try:
+            if path.lower().endswith(".linstitch"):
+                hoop_id, layers = load_project(path)
+                self._push_undo()
+                if merge:
+                    self.layers.extend(layers)
+                else:
+                    self.hoop_id = hoop_id
+                    self.canvas.hoop = hoop_by_id(hoop_id)
+                    self.layers = layers
+                    self.project_path = path
+                    self._sync_hoop_combo()
+                self.selected_idx = len(self.layers) - 1 if self.layers else -1
+                self.canvas.sim_limit = None
+                self._refresh_all()
+                self.canvas.fit_hoop()
+                self._status(f"Loaded project {os.path.basename(path)}")
+                return
+
+            pat = PatternHandle.load(path)
+            self._push_undo()
+            if not merge:
+                self.layers = []
+                self.project_path = None
+            pat.center()
+            self.layers.append(DesignLayer(name=pat.name or os.path.basename(path), pattern=pat, visible=True))
+            self.selected_idx = len(self.layers) - 1
+            self.canvas.sim_limit = None
+            self._refresh_all()
+            self.canvas.fit_hoop()
+            self._status(f"Imported {os.path.basename(path)} ({pat.stats().stitch_count:,} stitches)")
+        except Exception as e:
+            self._error(f"Could not open {os.path.basename(path)}", str(e))
+
+    def _open_dialog(self, merge: bool) -> None:
+        dlg = Gtk.FileChooserDialog(
+            title="Merge Design" if merge else "Open Design / Project",
+            parent=self,
+            action=Gtk.FileChooserAction.OPEN,
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        flt = Gtk.FileFilter()
+        flt.set_name("Embroidery & LinStitch Files")
+        for pat in ("*.linstitch",) + EMBROIDERY_EXTS:
+            flt.add_pattern(pat)
+        dlg.add_filter(flt)
+        if dlg.run() == Gtk.ResponseType.OK:
+            self._load_any(dlg.get_filename(), merge=merge)
+        dlg.destroy()
+
+    def _save_project(self) -> None:
+        path = self.project_path
+        if not path:
+            dlg = Gtk.FileChooserDialog(
+                title="Save LinStitch Project", parent=self, action=Gtk.FileChooserAction.SAVE
+            )
+            dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_SAVE, Gtk.ResponseType.OK)
+            dlg.set_do_overwrite_confirmation(True)
+            dlg.set_current_name("design.linstitch")
+            if dlg.run() == Gtk.ResponseType.OK:
+                path = dlg.get_filename()
+                if not path.lower().endswith(".linstitch"):
+                    path += ".linstitch"
+            dlg.destroy()
+        if path:
+            try:
+                save_project(path, self.hoop_id, self.layers)
+                self.project_path = path
+                self._status(f"Saved {os.path.basename(path)}")
+            except Exception as e:
+                self._error("Could not save project", str(e))
+
+    def _export_dialog(self) -> None:
+        if not any(l.visible for l in self.layers):
+            self._error("Nothing to export", "Add or show at least one design layer first.")
+            return
+        dlg = Gtk.FileChooserDialog(
+            title="Export Machine Embroidery File", parent=self, action=Gtk.FileChooserAction.SAVE
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, "Export", Gtk.ResponseType.OK)
+        dlg.set_do_overwrite_confirmation(True)
+        dlg.set_current_name("design.dst")
+        for label, ext in (
+            ("Tajima DST (*.dst)", "*.dst"),
+            ("Brother PES (*.pes)", "*.pes"),
+            ("Janome JEF (*.jef)", "*.jef"),
+            ("Melco/Bernina EXP (*.exp)", "*.exp"),
+            ("Pfaff/Husqvarna VP3 (*.vp3)", "*.vp3"),
+        ):
+            f = Gtk.FileFilter()
+            f.set_name(label)
+            f.add_pattern(ext)
+            dlg.add_filter(f)
+        if dlg.run() == Gtk.ResponseType.OK:
+            path = dlg.get_filename()
+            ext = os.path.splitext(path)[1].lower()
+            if ext not in (".dst", ".pes", ".jef", ".exp", ".vp3"):
+                path += ".dst"
+            try:
+                self._combined_pattern().save(path)
+                self._status(f"Exported {os.path.basename(path)}")
+            except Exception as e:
+                self._error("Could not export design", str(e))
+        dlg.destroy()
+
+    def _error(self, title: str, msg: str) -> None:
+        d = Gtk.MessageDialog(
+            transient_for=self, flags=0, message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.OK, text=title,
+        )
+        d.format_secondary_text(msg)
+        d.run()
+        d.destroy()
+
+    def _on_key_press(self, _w, ev: Gdk.EventKey) -> bool:
+        ctrl = bool(ev.state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and ev.keyval == Gdk.KEY_z:
+            self._undo()
+            return True
+        if ctrl and ev.keyval == Gdk.KEY_y:
+            self._redo()
+            return True
+        if ctrl and ev.keyval == Gdk.KEY_s:
+            self._save_project()
+            return True
+        if ctrl and ev.keyval == Gdk.KEY_o:
+            self._open_dialog(merge=False)
+            return True
+        if ev.keyval == Gdk.KEY_f and not ctrl:
+            self.canvas.fit_hoop()
+            return True
+        if ev.keyval == Gdk.KEY_space and not ctrl:
+            self._sim_toggle()
+            return True
+        return False

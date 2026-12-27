@@ -1,0 +1,10 @@
+[package]
+name = "linstitch-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Clean-room machine embroidery stitch engine and multi-format codec"
+
+[lib]
+name = "linstitch_core"
+crate-type = ["cdylib", "rlib"]
