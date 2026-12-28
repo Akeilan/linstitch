@@ -2,7 +2,7 @@
 Type=Application
 Name=LinStitch
 Comment=Clean-room machine embroidery studio
-Exec=/home/ron/src/linstitch/run.sh %F
+Exec=linstitch %F
 Icon=linstitch
 Terminal=false
 Categories=Graphics;Design;
