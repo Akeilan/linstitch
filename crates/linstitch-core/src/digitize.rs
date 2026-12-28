@@ -45,12 +45,12 @@ pub struct StitchParams {
 impl Default for StitchParams {
     fn default() -> Self {
         Self {
-            stitch_len: 28.0,
-            row_spacing: 4.5,
+            stitch_len: 35.0,
+            row_spacing: 3.6,
             angle_deg: 0.0,
             stagger: 0.33,
             satin_width: 24.0,
-            satin_density: 4.5,
+            satin_density: 4.2,
             pull_comp: 2.0,
             underlay: true,
             lock_stitches: true,
@@ -546,8 +546,8 @@ pub fn generate_tatami(
             pat,
             rings,
             params.angle_deg + 90.0,
-            (params.row_spacing * 4.8).max(20.0),
-            (params.stitch_len * 1.4).max(32.0),
+            (params.row_spacing * 3.6).max(14.0),
+            (params.stitch_len * 1.25).max(36.0),
             0.0,
             0.0,
             false,

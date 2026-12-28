@@ -52,12 +52,12 @@ class _CStitchParams(ctypes.Structure):
 
 @dataclass
 class StitchParams:
-    stitch_len: float = 28.0    # 0.1 mm (2.8 mm)
-    row_spacing: float = 4.5    # 0.1 mm (0.45 mm)
+    stitch_len: float = 35.0    # 0.1 mm (3.5 mm — flatter 40wt fill coverage)
+    row_spacing: float = 3.6    # 0.1 mm (0.36 mm — opaque 40wt tatami spacing)
     angle_deg: float = 0.0
     stagger: float = 0.33
     satin_width: float = 24.0   # 0.1 mm (2.4 mm)
-    satin_density: float = 4.5  # 0.1 mm (0.45 mm)
+    satin_density: float = 4.2  # 0.1 mm (0.42 mm — decoupled from tatami fill)
     pull_comp: float = 2.0      # 0.1 mm (0.2 mm)
     underlay: bool = True
     lock_stitches: bool = True

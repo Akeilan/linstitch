@@ -63,14 +63,16 @@ class DigitizeDialog(Gtk.Dialog):
         self.spin_angle.set_value(35.0)
         row(2, "Tatami fill angle (°):", self.spin_angle)
 
-        self.spin_row = Gtk.SpinButton.new_with_range(0.25, 2.0, 0.05)
+        self.spin_row = Gtk.SpinButton.new_with_range(0.25, 2.0, 0.02)
         self.spin_row.set_digits(2)
-        self.spin_row.set_value(0.45)
+        self.spin_row.set_value(0.36)
+        self.spin_row.set_tooltip_text("40wt thread: 0.35–0.38 mm for opaque fill; 0.42–0.45 mm for lighter/looser fill")
         row(3, "Fill row spacing (mm):", self.spin_row)
 
-        self.spin_len = Gtk.SpinButton.new_with_range(1.0, 6.0, 0.2)
+        self.spin_len = Gtk.SpinButton.new_with_range(1.0, 6.0, 0.1)
         self.spin_len.set_digits(1)
-        self.spin_len.set_value(2.8)
+        self.spin_len.set_value(3.5)
+        self.spin_len.set_tooltip_text("40wt tatami: 3.2–4.0 mm lays flatter and covers more fabric than short stitches")
         row(4, "Stitch length (mm):", self.spin_len)
 
         self.spin_pull = Gtk.SpinButton.new_with_range(0.0, 1.0, 0.05)
@@ -166,7 +168,7 @@ class DigitizeDialog(Gtk.Dialog):
             angle_deg=self.spin_angle.get_value(),
             stagger=0.33,
             satin_width=self.spin_satin_w.get_value() * 10.0,
-            satin_density=max(3.5, self.spin_row.get_value() * 10.0),
+            satin_density=max(4.0, self.spin_row.get_value() * 10.0),
             pull_comp=self.spin_pull.get_value() * 10.0,
             underlay=self.chk_underlay.get_active(),
             lock_stitches=self.chk_locks.get_active(),
