@@ -133,3 +133,45 @@ fn merge_and_transforms_work() {
     a.push(0, 0, StitchCmd::Stitch);
     assert!(remove_zero_stitches(&mut a) >= 1);
 }
+
+#[test]
+fn merge_same_color_layers_avoids_extra_color_changes() {
+    let mut a = Pattern::new("base");
+    a.add_thread(Thread::rgb(37, 68, 114));
+    a.push(0, 0, StitchCmd::Stitch);
+    a.push(100, 0, StitchCmd::Stitch);
+    a.ensure_end();
+
+    for x in [200, 300, 400] {
+        let mut s = Pattern::new("star");
+        s.add_thread(Thread::rgb(255, 255, 255));
+        s.push(x, 0, StitchCmd::Stitch);
+        s.push(x + 10, 10, StitchCmd::Stitch);
+        s.ensure_end();
+        merge_into(&mut a, &s);
+    }
+
+    assert_eq!(a.count_color_blocks(), 2, "expected 1 color change (blue -> white), got {}", a.count_color_blocks());
+    assert_eq!(a.threads.len(), 2);
+}
+
+#[test]
+fn dst_trim_emits_three_consecutive_jumps() {
+    let mut p = Pattern::new("trim_test");
+    p.add_thread(Thread::rgb(255, 255, 255));
+    p.push(0, 0, StitchCmd::Stitch);
+    p.push(20, 0, StitchCmd::Stitch);
+    p.push(20, 0, StitchCmd::Trim);
+    p.push(100, 0, StitchCmd::Jump);
+    p.push(100, 0, StitchCmd::Stitch);
+    p.push(120, 0, StitchCmd::Stitch);
+    p.ensure_end();
+
+    let bytes = encode(&p, Format::Dst).unwrap();
+    let body = &bytes[512..];
+    let trim_seq = [0x00, 0x00, 0x83, 0x00, 0x00, 0x83, 0x00, 0x00, 0x83];
+    assert!(
+        body.windows(trim_seq.len()).any(|w| w == trim_seq),
+        "expected 3 consecutive 00 00 83 trim records in DST body"
+    );
+}

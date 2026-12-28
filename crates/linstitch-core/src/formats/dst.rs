@@ -140,7 +140,10 @@ pub fn write(pat: &Pattern) -> Result<Vec<u8>, String> {
 
     let mut cx = 0i32;
     let mut cy = 0i32;
-    for s in split {
+    let mut last_was_trim = false;
+    let mut i = 0usize;
+    while i < split.len() {
+        let s = split[i];
         let dx = (s.x - cx).clamp(-DST_MAX_DELTA, DST_MAX_DELTA);
         let dy = -(s.y - cy).clamp(-DST_MAX_DELTA, DST_MAX_DELTA); // Screen +Y down -> machine +Y up
         match s.command() {
@@ -148,26 +151,44 @@ pub fn write(pat: &Pattern) -> Result<Vec<u8>, String> {
                 out.extend_from_slice(&encode_record(dx, dy, 0x03));
                 cx = s.x;
                 cy = s.y;
+                last_was_trim = false;
             }
             StitchCmd::Jump => {
                 out.extend_from_slice(&encode_record(dx, dy, 0x83));
                 cx = s.x;
                 cy = s.y;
+                last_was_trim = false;
             }
             StitchCmd::Trim => {
-                out.extend_from_slice(&encode_record(0, 0, 0x83));
+                // Skip redundant trims immediately before another trim, color change, or end.
+                let next_cmd = split.get(i + 1).map(|n| n.command());
+                let redundant = last_was_trim
+                    || matches!(
+                        next_cmd,
+                        None | Some(StitchCmd::Trim)
+                            | Some(StitchCmd::ColorChange)
+                            | Some(StitchCmd::Stop)
+                            | Some(StitchCmd::End)
+                    );
+                if !redundant {
+                    // Standard Tajima/Brother DST trim sequence: 3 consecutive zero-motion JUMPs.
+                    let trim_rec = encode_record(0, 0, 0x83);
+                    out.extend_from_slice(&trim_rec);
+                    out.extend_from_slice(&trim_rec);
+                    out.extend_from_slice(&trim_rec);
+                    last_was_trim = true;
+                }
             }
-            StitchCmd::ColorChange => {
+            StitchCmd::ColorChange | StitchCmd::Stop => {
                 out.extend_from_slice(&encode_record(0, 0, 0xC3));
-            }
-            StitchCmd::Stop => {
-                out.extend_from_slice(&encode_record(0, 0, 0xC3));
+                last_was_trim = false;
             }
             StitchCmd::End => {
                 out.extend_from_slice(&[0x00, 0x00, 0xF3]);
                 return Ok(out);
             }
         }
+        i += 1;
     }
     out.extend_from_slice(&[0x00, 0x00, 0xF3]);
     Ok(out)

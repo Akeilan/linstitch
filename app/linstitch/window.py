@@ -1309,7 +1309,9 @@ class LinStitchWindow(Gtk.Window):
             if ext not in (".dst", ".pes", ".jef", ".exp", ".vp3"):
                 path += ".dst"
             try:
-                self._combined_pattern().save(path)
+                combined = self._combined_pattern()
+                combined.name = os.path.splitext(os.path.basename(path))[0] or "design"
+                combined.save(path)
                 self._status(f"Exported {os.path.basename(path)}")
             except Exception as e:
                 self._error("Could not export design", str(e))

@@ -167,7 +167,10 @@ pub fn remove_zero_stitches(pat: &mut Pattern) -> usize {
     removed
 }
 
-/// Merges `other` onto `pat` with a trim + color change separator.
+/// Merges `other` onto `pat`. Emits a `ColorChange` separator only when the
+/// incoming block has a different RGB thread color from `pat`'s last block;
+/// consecutive layers of the same color get a clean `Trim` (and `Jump` if
+/// needed) so viewers/machines never invent extra color stops.
 pub fn merge_into(pat: &mut Pattern, other: &Pattern) {
     if other.stitches.is_empty() {
         return;
@@ -176,13 +179,43 @@ pub fn merge_into(pat: &mut Pattern, other: &Pattern) {
     while pat.stitches.last().map(|s| s.command()) == Some(StitchCmd::End) {
         pat.stitches.pop();
     }
-    if !pat.stitches.is_empty() {
-        let (x, y) = pat.stitches.last().map(|s| (s.x, s.y)).unwrap_or((0, 0));
-        pat.push(x, y, StitchCmd::Trim);
-        pat.push(x, y, StitchCmd::ColorChange);
-    }
     let other_blocks = other.count_color_blocks();
-    for i in 0..other_blocks {
+    let other_first_thread = other.thread_for_block(0);
+    let same_first_color = if !pat.stitches.is_empty() {
+        let last_idx = pat.count_color_blocks().saturating_sub(1);
+        let prev_t = pat.thread_for_block(last_idx);
+        (prev_t.r, prev_t.g, prev_t.b)
+            == (other_first_thread.r, other_first_thread.g, other_first_thread.b)
+    } else {
+        false
+    };
+
+    let first_non_end = other
+        .stitches
+        .iter()
+        .find(|s| s.command() != StitchCmd::End)
+        .copied();
+
+    if !pat.stitches.is_empty() {
+        while pat.stitches.last().map(|s| s.command()) == Some(StitchCmd::Trim) {
+            pat.stitches.pop();
+        }
+        let (x, y) = pat.stitches.last().map(|s| (s.x, s.y)).unwrap_or((0, 0));
+        if same_first_color {
+            pat.push(x, y, StitchCmd::Trim);
+            if let Some(fs) = first_non_end {
+                if fs.command() == StitchCmd::Stitch && (fs.x != x || fs.y != y) {
+                    pat.push(fs.x, fs.y, StitchCmd::Jump);
+                }
+            }
+        } else {
+            pat.push(x, y, StitchCmd::Trim);
+            pat.push(x, y, StitchCmd::ColorChange);
+        }
+    }
+
+    let start_block = if same_first_color { 1 } else { 0 };
+    for i in start_block..other_blocks {
         pat.threads.push(other.thread_for_block(i));
     }
     for &s in &other.stitches {
