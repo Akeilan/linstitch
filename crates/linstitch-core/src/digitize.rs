@@ -66,7 +66,9 @@ fn push_pt(pat: &mut Pattern, p: Point, cmd: StitchCmd) {
     pat.push(p.x.round() as i32, p.y.round() as i32, cmd);
 }
 
-/// Emits a tiny 3-stitch tie-in / tie-off micro-anchor (~0.4 mm) to prevent unraveling.
+/// Emits a non-binding tie-in / tie-off lock stitch spanning 0.8 mm strictly along
+/// the stitch direction (3 distinct points: +0.8 mm, +0.4 mm, origin) so the needle
+/// never stacks 5 drops inside 0.4 mm or pokes outside exact boundaries.
 pub fn emit_lock(pat: &mut Pattern, p: Point, dir: Point) {
     let len = (dir.x * dir.x + dir.y * dir.y).sqrt();
     let (ux, uy) = if len > 1e-4 {
@@ -74,11 +76,10 @@ pub fn emit_lock(pat: &mut Pattern, p: Point, dir: Point) {
     } else {
         (1.0, 0.0)
     };
-    let step = 4.0; // 0.4 mm
-    let q = Point::new(p.x + ux * step, p.y + uy * step);
+    let q = Point::new(p.x + ux * 8.0, p.y + uy * 8.0);
+    let r = Point::new(p.x + ux * 4.0, p.y + uy * 4.0);
     push_pt(pat, q, StitchCmd::Stitch);
-    push_pt(pat, p, StitchCmd::Stitch);
-    push_pt(pat, q, StitchCmd::Stitch);
+    push_pt(pat, r, StitchCmd::Stitch);
     push_pt(pat, p, StitchCmd::Stitch);
 }
 
@@ -299,35 +300,55 @@ fn scanline_spans(rings: &[Vec<Point>], y_scan: f64) -> Vec<(f64, f64)> {
     spans
 }
 
-fn balance_tatami_ends(xs: &mut Vec<f64>, slen: f64) {
-    let min_end = (slen * 0.42).max(10.0); // >= 1.0 mm (or 42% of target stitch length)
-    let max_stretch = slen * 1.25;         // <= 125% target (~3.5 mm for 2.8 mm default)
+/// Divides a tatami run `(x0, x1)` into evenly distributed stitches strictly inside
+/// `[min_len, max_len]` while preserving organic brick stagger on the first stitch
+/// (eliminates short end stubs and vertical groove lines simultaneously).
+fn distribute_tatami_span(xs: &mut Vec<f64>, x0: f64, x1: f64, slen: f64, stagger: f64, row_idx: usize) {
+    let span_w = x1 - x0;
+    if span_w <= 0.1 {
+        return;
+    }
+    let min_len = (slen * 0.57).max(16.0);
+    let max_cap = if slen > 38.0 { 55.0 } else { 45.0 }; // keep top-pass <= 4.5 mm; allow open underlay
+    let max_len = (slen * 1.18).min(max_cap).max(min_len + 2.0);
 
-    // Balance START edge stub without disturbing the rest of the row's brick stagger.
-    if xs.len() >= 3 {
-        let d_start = xs[1] - xs[0];
-        if d_start < min_end {
-            let comb = xs[2] - xs[0];
-            if comb <= max_stretch {
-                xs.remove(1);
-            } else {
-                xs[1] = 0.5 * (xs[0] + xs[2]);
-            }
-        }
+    if span_w <= max_len {
+        xs.push(x1);
+        return;
     }
 
-    // Balance END edge stub symmetrically.
-    if xs.len() >= 3 {
-        let m = xs.len();
-        let d_end = xs[m - 1] - xs[m - 2];
-        if d_end < min_end {
-            let comb = xs[m - 1] - xs[m - 3];
-            if comb <= max_stretch {
-                xs.remove(m - 2);
-            } else {
-                xs[m - 2] = 0.5 * (xs[m - 3] + xs[m - 1]);
-            }
-        }
+    let n_min = (span_w / max_len).ceil().max(2.0) as usize;
+    let mut n = (span_w / slen).round().max(n_min as f64) as usize;
+    while n > n_min && span_w / (n as f64) < min_len {
+        n -= 1;
+    }
+
+    let step = span_w / n as f64;
+    let phase = if stagger > 0.0 {
+        ((row_idx as f64) * stagger).fract()
+    } else {
+        0.5
+    };
+
+    if n == 2 {
+        let slack = (step - min_len).min(max_len - step).max(0.0);
+        let d_first = step + (phase - 0.5) * 1.4 * slack;
+        xs.push(x0 + d_first);
+        xs.push(x1);
+        return;
+    }
+
+    let rem_min = (n - 1) as f64 * min_len;
+    let rem_max = (n - 1) as f64 * max_len;
+    let d_lo = min_len.max(span_w - rem_max);
+    let d_hi = max_len.min(span_w - rem_min).max(d_lo);
+    let target_first = step + (phase - 0.5) * 0.85 * slen;
+    let d_first = target_first.clamp(d_lo, d_hi);
+    let rem = span_w - d_first;
+    xs.push(x0 + d_first);
+    for k in 1..=(n - 1) {
+        let t = k as f64 / (n - 1) as f64;
+        xs.push(x0 + d_first + rem * t);
     }
 }
 
@@ -445,12 +466,12 @@ fn emit_tatami_pass(
         used[r][si] = true;
         let ry = rows[r].0;
         let (x0, x1) = rows[r].1[si];
-        let phase = ((r as f64) * stagger).fract() * slen;
 
         // Build interior stitch X positions:
         // - Satin fill (`auto_split_max = Some(max_w)`): pure wall-to-wall endpoints, splitting
         //   only when a span exceeds `max_w` (e.g. 9.0 mm) to prevent snagging loops.
-        // - Tatami fill (`auto_split_max = None`): evenly spaced brick-staggered rows.
+        // - Tatami fill (`auto_split_max = None`): measure the run and divide evenly into
+        //   stitches strictly inside the healthy length range (no end stubs!).
         let mut xs = Vec::new();
         xs.push(x0);
         let span_w = x1 - x0;
@@ -467,20 +488,9 @@ fn emit_tatami_pass(
                     }
                 }
             }
+            xs.push(x1);
         } else {
-            let first_grid = ((x0 - phase) / slen).floor() * slen + phase + slen;
-            let mut gx = first_grid;
-            while gx < x1 {
-                if gx > x0 {
-                    xs.push(gx);
-                }
-                gx += slen;
-            }
-            xs.push(x1);
-            balance_tatami_ends(&mut xs, slen);
-        }
-        if auto_split_max.is_some() {
-            xs.push(x1);
+            distribute_tatami_span(&mut xs, x0, x1, slen, stagger, r);
         }
         if rev {
             xs.reverse();

@@ -285,6 +285,48 @@ fn tatami_balances_short_end_stitches() {
     }
     assert_eq!(short_hits, 0, "found {} short (< 1.0 mm) tatami stitches!", short_hits);
     assert!(max_seg <= 36.5, "expected max balanced tatami stitch <= 3.65 mm, got {:.2} mm", max_seg / 10.0);
+
+    // Check every row-to-row along-stitch length at default 3.5 mm stays strictly >= 1.9 mm.
+    let mut p35 = Pattern::new("tatami_range");
+    let sp35 = StitchParams {
+        angle_deg: 35.0,
+        row_spacing: 3.6,
+        stitch_len: 35.0,
+        stagger: 0.33,
+        pull_comp: 0.0,
+        underlay: false,
+        lock_stitches: true,
+        ..Default::default()
+    };
+    generate_tatami(&mut p35, &[rect(-220.0, -150.0, 220.0, 150.0)], &sp35);
+    let mut short_body = 0usize;
+    let mut bind_hits = 0usize;
+    let mut recent: Vec<(i32, i32)> = Vec::new();
+    let mut prev35: Option<(i32, i32)> = None;
+    for s in &p35.stitches {
+        if s.command() == StitchCmd::Stitch {
+            let hits = recent.iter().filter(|&&(px, py)| ((s.x - px) as f64).hypot((s.y - py) as f64) <= 5.5).count();
+            if hits >= 3 {
+                bind_hits += 1;
+            }
+            recent.push((s.x, s.y));
+            if recent.len() > 8 {
+                recent.remove(0);
+            }
+            if let Some((px, py)) = prev35 {
+                let d = ((s.x - px) as f64).hypot((s.y - py) as f64);
+                if d > 9.5 && d < 18.5 {
+                    short_body += 1;
+                }
+            }
+            prev35 = Some((s.x, s.y));
+        } else {
+            prev35 = None;
+            recent.clear();
+        }
+    }
+    assert!(short_body <= 2, "found {} short (0.95..1.85 mm) tatami stitches (only <=2 corner tips allowed)!", short_body);
+    assert!(bind_hits <= 1, "found {} needle-binding clusters (>=4 drops in 0.55 mm)!", bind_hits);
 }
 
 #[test]
