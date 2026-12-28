@@ -303,3 +303,20 @@ fn centerline_traces_thin_stroke_cleanly() {
     assert!(generate_centerline_stroke(&mut bean, &[thin_bar], &StitchParams::default(), true));
     assert!(bean.stats(650.0).stitch_count > sr.stitch_count * 2, "expected triple-bean to triple passes");
 }
+
+#[test]
+fn centerline_emits_crisp_mini_dot_for_tiny_circle() {
+    let n = 12;
+    let dot: Vec<Point> = (0..n)
+        .map(|k| {
+            let a = 2.0 * std::f64::consts::PI * k as f64 / n as f64;
+            Point::new(5.0 * a.cos(), 5.0 * a.sin()) // 1.0 x 1.0 mm dot
+        })
+        .collect();
+    let mut pat = Pattern::new("star_dot");
+    let ok = generate_centerline_stroke(&mut pat, &[dot], &StitchParams::default(), false);
+    assert!(ok, "expected tiny dot fallback to emit stitches");
+    let st = pat.stats(650.0);
+    assert_eq!(st.trim_count, 1, "expected 1 trim for mini dot, got {}", st.trim_count);
+    assert_eq!(st.stitch_count, 4, "expected crisp 4-stitch + cross for 1.0 mm dot, got {}", st.stitch_count);
+}

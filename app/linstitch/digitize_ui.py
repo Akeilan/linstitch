@@ -102,9 +102,13 @@ class DigitizeDialog(Gtk.Dialog):
         self.chk_lineart.set_active(False)
         box.pack_start(self.chk_lineart, False, False, 0)
 
-        self.chk_smart = Gtk.CheckButton(label="Auto-match stitch type (fine lines → Bean, text → Satin, large → Tatami)")
+        self.chk_smart = Gtk.CheckButton(label="Auto-match stitch type (fine lines → Bean, text/leaves → Satin, large → Tatami)")
         self.chk_smart.set_active(True)
         box.pack_start(self.chk_smart, False, False, 0)
+
+        self.chk_solid_base = Gtk.CheckButton(label="Sew solid background base (no holes punched under small emblems/stars)")
+        self.chk_solid_base.set_active(True)
+        box.pack_start(self.chk_solid_base, False, False, 0)
 
         self.chk_outline = Gtk.CheckButton(label="Add satin outline around filled regions")
         self.chk_outline.set_active(False)
@@ -170,7 +174,12 @@ class DigitizeDialog(Gtk.Dialog):
         stroke_mode = int(self.stroke_combo.get_active_id() or "2")
         add_outline = self.chk_outline.get_active()
         layers = regions_to_layers(
-            regions, params, stroke_mode, add_outline, smart_auto=self.chk_smart.get_active()
+            regions,
+            params,
+            stroke_mode,
+            add_outline,
+            smart_auto=self.chk_smart.get_active(),
+            solid_base=self.chk_solid_base.get_active(),
         )
         if not layers:
             raise ValueError("Shapes were too small to generate stitches at that target width.")
@@ -294,13 +303,25 @@ def _auto_stitch_type(reg: DigitizeRegion) -> str:
         return "centerline_bean"
     if len(reg.rings) > 3:
         return "tatami"
-    if w < 0.72:
+    if w < 0.65:
         return "centerline"       # hairline detail / tiny serif text -> crisp single run
-    if w < 1.35:
-        return "centerline_bean"  # ink line art / eyebrows / beard -> bold triple-bean
+    if w < 0.80:
+        return "centerline_bean"  # ink line art / thin rings -> bold triple-bean
     if w < 5.2:
-        return "satin_fill"       # medium strokes / display lettering -> glossy satin
+        return "satin_fill"       # medium strokes / lettering / laurel leaves -> glossy satin
     return "tatami"               # large solid fills -> staggered tatami
+
+
+def _poly_area_abs(pts: list) -> float:
+    n = len(pts)
+    if n < 3:
+        return 0.0
+    s = 0.0
+    for i in range(n):
+        x0, y0 = pts[i]
+        x1, y1 = pts[(i + 1) % n]
+        s += x0 * y1 - x1 * y0
+    return 0.5 * abs(s)
 
 
 def regions_to_layers(
@@ -309,24 +330,46 @@ def regions_to_layers(
     stroke_mode: int = 2,
     add_outline: bool = False,
     smart_auto: bool = False,
+    solid_base: bool = False,
 ) -> List[DesignLayer]:
     """Converts traced/parsed regions into LinStitch `DesignLayer` objects using Rust core."""
+    # Optional patch optimization: keep the largest filled background layer completely solid
+    # (no Swiss-cheese holes under stars/wreaths/text!) and stitch it FIRST underneath.
+    base_idx: Optional[int] = None
+    if solid_base and len(regions) >= 2:
+        filled_cands = [
+            (i, _poly_area_abs(r.rings[0]))
+            for i, r in enumerate(regions)
+            if r.filled and r.rings and len(r.rings) > 1
+        ]
+        if filled_cands:
+            best_i, best_a = max(filled_cands, key=lambda t: t[1])
+            if best_a >= 12000.0:  # >= 120 mm^2 real background patch/oval
+                base_idx = best_i
+
+    ordered = list(enumerate(regions))
+    if base_idx is not None:
+        ordered.sort(key=lambda t: 0 if t[0] == base_idx else 1)
+
     layers: List[DesignLayer] = []
-    for idx, reg in enumerate(regions):
+    for idx, reg in ordered:
         r, g, b = reg.rgb
         thread = Thread(r, g, b, name=reg.name, brand="Digitized", code=f"DG{idx+1:02d}")
+        rings = [reg.rings[0]] if (idx == base_idx and reg.rings) else reg.rings
         if not reg.filled:
             st_type = _MODE_TO_TYPE.get(int(stroke_mode), "satin")
+        elif idx == base_idx:
+            st_type = "tatami"
         elif smart_auto:
             st_type = _auto_stitch_type(reg)
         else:
             st_type = "tatami"
         source = {
-            "rings": [[[float(p[0]), float(p[1])] for p in ring] for ring in reg.rings],
+            "rings": [[[float(p[0]), float(p[1])] for p in ring] for ring in rings],
             "closed": bool(reg.closed),
             "stitch_type": st_type,
             "params": params_to_dict(params),
-            "add_outline": bool(add_outline) if (reg.filled and st_type in ("tatami", "satin_fill")) else False,
+            "add_outline": bool(add_outline) if (reg.filled and st_type in ("tatami", "satin_fill") and idx != base_idx) else False,
             "outline_mode": int(stroke_mode),
         }
         pat = build_pattern_from_source(reg.name, thread, source)

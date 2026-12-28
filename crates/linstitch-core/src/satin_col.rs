@@ -1280,8 +1280,45 @@ pub fn generate_centerline_stroke(
         trace_skeleton_branches(&grid, &dt),
         grid.cell * 1.6,
     );
+    // Tiny circular dots (e.g., starfield dots on flags/logos, periods `.`, dot on `i`)
+    // collapse to 0 skeleton branches—emit a crisp mini `+` knot/star stitch instead of dropping!
     if branches.is_empty() {
-        return false;
+        let outer = &rings[0];
+        if outer.len() < 3 {
+            return false;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in outer {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        let w = max_x - min_x;
+        let h = max_y - min_y;
+        if w > 30.0 || h > 30.0 || (w < 1.5 && h < 1.5) {
+            return false;
+        }
+        let cx = 0.5 * (min_x + max_x);
+        let cy = 0.5 * (min_y + max_y);
+        let rx = (w * 0.42).max(2.0);
+        let ry = (h * 0.42).max(2.0);
+        push_pt(pat, Point::new(cx - rx, cy), StitchCmd::Jump);
+        push_pt(pat, Point::new(cx - rx, cy), StitchCmd::Stitch);
+        push_pt(pat, Point::new(cx + rx, cy), StitchCmd::Stitch);
+        push_pt(pat, Point::new(cx, cy - ry), StitchCmd::Stitch);
+        push_pt(pat, Point::new(cx, cy + ry), StitchCmd::Stitch);
+        if w >= 11.0 || h >= 11.0 {
+            push_pt(pat, Point::new(cx - rx * 0.7, cy - ry * 0.7), StitchCmd::Stitch);
+            push_pt(pat, Point::new(cx + rx * 0.7, cy + ry * 0.7), StitchCmd::Stitch);
+        } else if triple_bean {
+            push_pt(pat, Point::new(cx - rx, cy), StitchCmd::Stitch);
+        }
+        push_pt(pat, Point::new(cx, cy), StitchCmd::Trim);
+        return true;
     }
 
     // Chain branches greedily nearest-endpoint-first for minimal travel & trims.

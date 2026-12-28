@@ -252,6 +252,88 @@ def _group_outer_and_holes(loops: List[List[Pt]]) -> List[List[List[Pt]]]:
     return list(groups.values())
 
 
+def _quantize_fg_kmeans(
+    rgba: np.ndarray, fg_mask: np.ndarray, max_colors: int
+) -> Tuple[np.ndarray, List[Tuple[int, int, int]]]:
+    """Contrast-preserving k-means++ quantizer for embroidery artwork.
+
+    Unlike Pillow's `MEDIANCUT` (which wastes palette slots splitting a 90% solid
+    background into near-identical shades while crushing a 5% high-contrast emblem),
+    this seeds farthest distinct colors weighted by `distance^2 * sqrt(freq)` so
+    small crisp logos, wreaths, stars, and lettering ALWAYS keep their exact color!
+    """
+    h, w = fg_mask.shape
+    fg_rgb = rgba[fg_mask, :3].astype(np.float32)
+    idx_map = np.full((h, w), -1, dtype=np.int32)
+    if len(fg_rgb) == 0:
+        return idx_map, []
+
+    # Bin into 5-bit/channel histogram (32x32x32) to find real distinct color modes fast.
+    q = (fg_rgb.astype(np.int32) >> 3)
+    keys = (q[:, 0] << 10) | (q[:, 1] << 5) | q[:, 2]
+    ukeys, ucounts = np.unique(keys, return_counts=True)
+    order = np.argsort(ucounts)[::-1]
+    max_bins = min(len(order), 128)
+    top_keys = ukeys[order[:max_bins]]
+    top_cnts = ucounts[order[:max_bins]].astype(np.float32)
+    bin_rgb = np.stack(
+        [
+            ((top_keys >> 10) & 31) * 8 + 4,
+            ((top_keys >> 5) & 31) * 8 + 4,
+            (top_keys & 31) * 8 + 4,
+        ],
+        axis=1,
+    ).astype(np.float32)
+
+    k_max = max(2, min(16, int(max_colors)))
+    # Seed 0 = dominant background/foreground color.
+    seeds = [bin_rgb[0].copy()]
+    min_d2 = np.sum((bin_rgb - seeds[0]) ** 2, axis=1)
+
+    for _ in range(1, k_max):
+        # Require the new color to be genuinely distinct (>= ~28 RGB distance away)
+        # AND meaningful (at least 0.15% of foreground pixels or >= 15 px).
+        min_freq = max(15.0, float(len(fg_rgb)) * 0.0015)
+        valid = (min_d2 >= (28.0 ** 2)) & (top_cnts >= min_freq)
+        if not np.any(valid):
+            break
+        scores = np.where(valid, min_d2 * np.sqrt(top_cnts), -1.0)
+        best = int(np.argmax(scores))
+        seeds.append(bin_rgb[best].copy())
+        d2_new = np.sum((bin_rgb - seeds[-1]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, d2_new)
+
+    centroids = np.stack(seeds, axis=0)  # (K, 3)
+
+    # Fast sample-based k-means refinement (6 iterations).
+    sample_count = min(len(fg_rgb), 16384)
+    if sample_count < len(fg_rgb):
+        sidx = np.linspace(0, len(fg_rgb) - 1, sample_count, dtype=int)
+        samp = fg_rgb[sidx]
+    else:
+        samp = fg_rgb
+
+    for _ in range(6):
+        # Distance (S, K)
+        d2 = np.sum((samp[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
+        labels = np.argmin(d2, axis=1)
+        for ci in range(len(centroids)):
+            m = labels == ci
+            if np.any(m):
+                centroids[ci] = np.mean(samp[m], axis=0)
+
+    # Assign all foreground pixels in chunks (low memory, very fast in NumPy).
+    fg_labels = np.empty(len(fg_rgb), dtype=np.int32)
+    chunk = 32768
+    for s in range(0, len(fg_rgb), chunk):
+        e = min(len(fg_rgb), s + chunk)
+        d2 = np.sum((fg_rgb[s:e, None, :] - centroids[None, :, :]) ** 2, axis=2)
+        fg_labels[s:e] = np.argmin(d2, axis=1)
+    idx_map[fg_mask] = fg_labels
+    palette = [(int(round(c[0])), int(round(c[1])), int(round(c[2]))) for c in centroids]
+    return idx_map, palette
+
+
 def _region_stroke_width_mm(rings_u: List[List[Pt]]) -> float:
     """Estimates mean stroke thickness (mm) via `2 * net_area / total_perimeter`."""
     if not rings_u:
@@ -361,23 +443,10 @@ def trace_image(
     if not np.any(fg_mask):
         return []
 
-    # Quantize ONLY foreground pixels so transparent/removed background doesn't waste palette slots.
-    fg_rgb = rgba[fg_mask, :3]
-    sample_count = min(len(fg_rgb), 16384)
-    if sample_count < len(fg_rgb):
-        idx = np.linspace(0, len(fg_rgb) - 1, sample_count, dtype=int)
-        pal_src = fg_rgb[idx]
-    else:
-        pal_src = fg_rgb
-    pal_img = Image.fromarray(pal_src.reshape(1, -1, 3), mode="RGB").quantize(
-        colors=max(2, min(16, int(max_colors))),
-        method=Image.Quantize.MEDIANCUT,
-    )
-    rgb_img = Image.fromarray(rgba[:, :, :3], mode="RGB")
-    q_img = rgb_img.quantize(palette=pal_img, dither=Image.Dither.NONE)
-    pal_flat = q_img.getpalette() or []
-    idx_map = np.array(q_img, dtype=np.int32)
-    idx_map[~fg_mask] = -1
+    # Contrast-preserving k-means++ keeps rare high-contrast emblems (e.g., silver-white
+    # UFP stars/wreaths on a huge navy blue flag) crisp without wasting slots on blue noise!
+    idx_map, pal_list = _quantize_fg_kmeans(rgba, fg_mask, max_colors)
+    pal_flat = [c for rgb in pal_list for c in rgb]
 
     # Sort color clusters largest-first so background fills stitch first
     unique_ids, counts = np.unique(idx_map[idx_map >= 0], return_counts=True)
