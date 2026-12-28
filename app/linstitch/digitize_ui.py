@@ -94,6 +94,18 @@ class DigitizeDialog(Gtk.Dialog):
         self.chk_bg.set_active(True)
         box.pack_start(self.chk_bg, False, False, 0)
 
+        self.chk_bg_holes = Gtk.CheckButton(label="Also skip enclosed background (counters in a/e/o, line-art gaps)")
+        self.chk_bg_holes.set_active(True)
+        box.pack_start(self.chk_bg_holes, False, False, 0)
+
+        self.chk_lineart = Gtk.CheckButton(label="Line art / B&W ink & text (single ink color, drops gray halos)")
+        self.chk_lineart.set_active(False)
+        box.pack_start(self.chk_lineart, False, False, 0)
+
+        self.chk_smart = Gtk.CheckButton(label="Auto-match stitch type (fine lines → Bean, text → Satin, large → Tatami)")
+        self.chk_smart.set_active(True)
+        box.pack_start(self.chk_smart, False, False, 0)
+
         self.chk_outline = Gtk.CheckButton(label="Add satin outline around filled regions")
         self.chk_outline.set_active(False)
         box.pack_start(self.chk_outline, False, False, 0)
@@ -138,6 +150,8 @@ class DigitizeDialog(Gtk.Dialog):
                 target_width_mm=target_w,
                 max_colors=int(self.spin_colors.get_value()),
                 skip_corner_bg=self.chk_bg.get_active(),
+                drop_enclosed_bg=self.chk_bg_holes.get_active(),
+                line_art=self.chk_lineart.get_active(),
             )
         if not regions:
             raise ValueError("No stitchable shapes found in that file.")
@@ -155,7 +169,9 @@ class DigitizeDialog(Gtk.Dialog):
         )
         stroke_mode = int(self.stroke_combo.get_active_id() or "2")
         add_outline = self.chk_outline.get_active()
-        layers = regions_to_layers(regions, params, stroke_mode, add_outline)
+        layers = regions_to_layers(
+            regions, params, stroke_mode, add_outline, smart_auto=self.chk_smart.get_active()
+        )
         if not layers:
             raise ValueError("Shapes were too small to generate stitches at that target width.")
         return layers
@@ -234,6 +250,9 @@ def build_pattern_from_source(
             for ring in rings:
                 if len(ring) >= 3:
                     pat.gen_stroke(ring, closed=True, mode=outline_mode, params=params)
+    elif st_type in ("centerline", "centerline_bean"):
+        pat.set_thread(0, thread)
+        pat.gen_centerline(rings, triple_bean=(st_type == "centerline_bean"), params=params)
     else:
         mode = _TYPE_TO_MODE.get(st_type, 2)
         pat.set_thread(0, thread)
@@ -248,10 +267,10 @@ def rebuild_layer_pattern(layer: DesignLayer, stitch_type: str, add_outline: Opt
     if not layer.source:
         raise ValueError("This layer has no editable vector source.")
     rings = layer.source.get("rings", [])
-    if stitch_type in ("tatami", "satin_fill", "applique") and not (
+    if stitch_type in ("tatami", "satin_fill", "centerline", "centerline_bean", "applique") and not (
         bool(layer.source.get("closed", True)) and any(len(r) >= 3 for r in rings)
     ):
-        raise ValueError("Fills and appliqué require a closed shape.")
+        raise ValueError("Fills, centerlines, and appliqué require a closed shape.")
 
     threads = layer.pattern.threads()
     primary = threads[0] if threads else Thread(26, 148, 128, name=layer.name, brand="Digitized", code="DG01")
@@ -264,24 +283,50 @@ def rebuild_layer_pattern(layer: DesignLayer, stitch_type: str, add_outline: Opt
     layer.pattern = new_pat
 
 
+def _auto_stitch_type(reg: DigitizeRegion) -> str:
+    """Chooses the right embroidery stitch from mean stroke thickness (`2 * Area / Perim`)."""
+    w = reg.stroke_width_mm
+    if w <= 0.0:
+        return "tatami"
+    # Multi-hole connected line-art (e.g., inked face + shirt) uses Tatami only if genuinely
+    # thick/solid; otherwise crisp Centerline Triple-Bean avoids blowing spikes across holes.
+    if len(reg.rings) > 3 and w < 2.2:
+        return "centerline_bean"
+    if len(reg.rings) > 3:
+        return "tatami"
+    if w < 0.72:
+        return "centerline"       # hairline detail / tiny serif text -> crisp single run
+    if w < 1.35:
+        return "centerline_bean"  # ink line art / eyebrows / beard -> bold triple-bean
+    if w < 5.2:
+        return "satin_fill"       # medium strokes / display lettering -> glossy satin
+    return "tatami"               # large solid fills -> staggered tatami
+
+
 def regions_to_layers(
     regions: List[DigitizeRegion],
     params: StitchParams,
     stroke_mode: int = 2,
     add_outline: bool = False,
+    smart_auto: bool = False,
 ) -> List[DesignLayer]:
     """Converts traced/parsed regions into LinStitch `DesignLayer` objects using Rust core."""
     layers: List[DesignLayer] = []
     for idx, reg in enumerate(regions):
         r, g, b = reg.rgb
         thread = Thread(r, g, b, name=reg.name, brand="Digitized", code=f"DG{idx+1:02d}")
-        st_type = "tatami" if reg.filled else _MODE_TO_TYPE.get(int(stroke_mode), "satin")
+        if not reg.filled:
+            st_type = _MODE_TO_TYPE.get(int(stroke_mode), "satin")
+        elif smart_auto:
+            st_type = _auto_stitch_type(reg)
+        else:
+            st_type = "tatami"
         source = {
             "rings": [[[float(p[0]), float(p[1])] for p in ring] for ring in reg.rings],
             "closed": bool(reg.closed),
             "stitch_type": st_type,
             "params": params_to_dict(params),
-            "add_outline": bool(add_outline) if reg.filled else False,
+            "add_outline": bool(add_outline) if (reg.filled and st_type in ("tatami", "satin_fill")) else False,
             "outline_mode": int(stroke_mode),
         }
         pat = build_pattern_from_source(reg.name, thread, source)

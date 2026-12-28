@@ -4,6 +4,7 @@ use crate::digitize::{
     basting_box, generate_applique, generate_bean, generate_running, generate_satin,
     generate_satin_fill, generate_tatami, Point, StitchParams,
 };
+use crate::satin_col::generate_centerline_stroke;
 use crate::formats::{read_file, write_file};
 use crate::ops::{color_sort_safe, merge_into, remove_zero_stitches};
 use crate::pattern::{Pattern, PatternStats, Stitch, StitchCmd, Thread};
@@ -488,6 +489,39 @@ pub extern "C" fn ls_gen_satin_fill(
         off += rl;
     }
     generate_satin_fill(pat, &rings, &params.into());
+    pat.ensure_end();
+}
+
+/// Generates a crisp centerline Running (`triple_bean = 0`) or Triple-Bean (`triple_bean = 1`)
+/// stitch down the skeleton of fine ink lines or small lettering.
+#[no_mangle]
+pub extern "C" fn ls_gen_centerline(
+    ptr: *mut Pattern,
+    xs: *const f64,
+    ys: *const f64,
+    ring_lens: *const usize,
+    ring_count: usize,
+    triple_bean: c_int,
+    params: CStitchParams,
+) {
+    if ptr.is_null() || xs.is_null() || ys.is_null() || ring_lens.is_null() || ring_count == 0 {
+        return;
+    }
+    let pat = unsafe { &mut *ptr };
+    let lens = unsafe { std::slice::from_raw_parts(ring_lens, ring_count) };
+    let Some(total) = lens.iter().try_fold(0usize, |acc, &rl| acc.checked_add(rl)) else {
+        return;
+    };
+    let all = unsafe { read_points(xs, ys, total) };
+    let mut rings = Vec::with_capacity(ring_count);
+    let mut off = 0usize;
+    for &rl in lens {
+        if rl >= 3 {
+            rings.push(all[off..off + rl].to_vec());
+        }
+        off += rl;
+    }
+    generate_centerline_stroke(pat, &rings, &params.into(), triple_bean != 0);
     pat.ensure_end();
 }
 

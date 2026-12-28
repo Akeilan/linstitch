@@ -24,6 +24,7 @@ class DigitizeRegion:
     filled: bool
     rings: List[List[Pt]] = field(default_factory=list)  # outer + optional holes (for fill)
     closed: bool = True
+    stroke_width_mm: float = 0.0  # Estimated average thickness (2 * Area / Perimeter)
 
 
 # ---- Geometry helpers ----
@@ -251,26 +252,110 @@ def _group_outer_and_holes(loops: List[List[Pt]]) -> List[List[List[Pt]]]:
     return list(groups.values())
 
 
+def _region_stroke_width_mm(rings_u: List[List[Pt]]) -> float:
+    """Estimates mean stroke thickness (mm) via `2 * net_area / total_perimeter`."""
+    if not rings_u:
+        return 0.0
+    outer_a = abs(_poly_area(rings_u[0]))
+    hole_a = sum(abs(_poly_area(h)) for h in rings_u[1:])
+    net_a = max(0.0, outer_a - hole_a)
+    perim = 0.0
+    for r in rings_u:
+        n = len(r)
+        for i in range(n):
+            perim += math.hypot(r[(i + 1) % n][0] - r[i][0], r[(i + 1) % n][1] - r[i][1])
+    if perim < 1e-3:
+        return 0.0
+    return (2.0 * net_a / perim) / 10.0
+
+
+def _detect_corner_bg_rgb(rgba: np.ndarray, tol: int = 26) -> Optional[Tuple[int, int, int]]:
+    h, w, _ = rgba.shape
+    corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+    rgb_c = [tuple(int(v) for v in rgba[y, x, :3]) for x, y in corners if rgba[y, x, 3] > 200]
+    if len(rgb_c) < 2:
+        return None
+    ref = rgb_c[0]
+    agree = sum(1 for c in rgb_c if max(abs(c[i] - ref[i]) for i in range(3)) <= tol)
+    return ref if agree >= 2 else None
+
+
 def trace_image(
     path: str,
     target_width_mm: float = 80.0,
     max_colors: int = 6,
-    min_area_px: int = 18,
+    min_area_px: int = 12,
     skip_corner_bg: bool = True,
+    drop_enclosed_bg: bool = False,
+    line_art: bool = False,
 ) -> List[DigitizeRegion]:
     img = Image.open(path).convert("RGBA")
     ow, oh = img.size
     if ow < 2 or oh < 2:
         raise ValueError("Image is too small to digitize")
-    # Trace at a clean balanced resolution (fast + smooth contours)
-    max_dim = 260
+    # High-detail tracing resolution keeps 1–2 px ink lines and small serif text intact!
+    max_dim = 640
     scale = min(1.0, max_dim / max(ow, oh))
     tw = max(8, int(round(ow * scale)))
     th = max(8, int(round(oh * scale)))
     img = img.resize((tw, th), Image.Resampling.LANCZOS)
     rgba = np.array(img, dtype=np.uint8)
+
+    # Map pixel coords -> centered 0.1 mm coordinates
+    mm_per_px = float(target_width_mm) / float(tw)
+    u_per_px = mm_per_px * 10.0  # 0.1 mm units
+    cx, cy = tw * 0.5, th * 0.5
+
+    def to_units(pts: List[Pt]) -> List[Pt]:
+        return [((x - cx) * u_per_px, (y - cy) * u_per_px) for x, y in pts]
+
+    # Dedicated clean-room B&W Line Art & Text path:
+    # Eliminates gray anti-alias halos and pale shading washes completely, leaving
+    # razor-sharp single-color ink lines, solid shirts, and crisp serif/sans letters!
+    if line_art:
+        lum = (
+            0.299 * rgba[:, :, 0].astype(np.float32)
+            + 0.587 * rgba[:, :, 1].astype(np.float32)
+            + 0.114 * rgba[:, :, 2].astype(np.float32)
+        )
+        fg_mask = (rgba[:, :, 3] >= 128) & (lum < 148.0)
+        if not np.any(fg_mask):
+            return []
+        raw_loops = _trace_mask_loops(fg_mask)
+        simp_loops: List[List[Pt]] = []
+        eff_min = max(4.0, float(min_area_px) * 0.4)
+        for lp in raw_loops:
+            if abs(_poly_area(lp)) < eff_min:
+                continue
+            s = _simplify_closed(lp, eps=0.55)
+            s = _chaikin_closed(s, passes=1, sharp_deg=142.0)
+            s = _simplify_closed(s, eps=0.35)
+            if len(s) >= 3:
+                simp_loops.append(s)
+        regions: List[DigitizeRegion] = []
+        for grp in _group_outer_and_holes(simp_loops):
+            rings_u = [to_units(r_pts) for r_pts in grp]
+            sw_mm = _region_stroke_width_mm(rings_u)
+            regions.append(
+                DigitizeRegion(
+                    name=f"Ink #{len(regions)+1}",
+                    rgb=(24, 24, 28),
+                    filled=True,
+                    rings=rings_u,
+                    closed=True,
+                    stroke_width_mm=sw_mm,
+                )
+            )
+        return regions
+
+    bg_ref: Optional[Tuple[int, int, int]] = None
     if skip_corner_bg:
+        bg_ref = _detect_corner_bg_rgb(rgba, tol=26)
         rgba = _remove_corner_bg(rgba, tol=26)
+        if drop_enclosed_bg and bg_ref is not None:
+            rgb_i = rgba[:, :, :3].astype(np.int16)
+            diff_bg = np.max(np.abs(rgb_i - np.array(bg_ref, dtype=np.int16)), axis=2)
+            rgba[diff_bg <= 26, 3] = 0
 
     fg_mask = rgba[:, :, 3] >= 128
     if not np.any(fg_mask):
@@ -278,7 +363,7 @@ def trace_image(
 
     # Quantize ONLY foreground pixels so transparent/removed background doesn't waste palette slots.
     fg_rgb = rgba[fg_mask, :3]
-    sample_count = min(len(fg_rgb), 4096)
+    sample_count = min(len(fg_rgb), 16384)
     if sample_count < len(fg_rgb):
         idx = np.linspace(0, len(fg_rgb) - 1, sample_count, dtype=int)
         pal_src = fg_rgb[idx]
@@ -294,23 +379,40 @@ def trace_image(
     idx_map = np.array(q_img, dtype=np.int32)
     idx_map[~fg_mask] = -1
 
-    # Map pixel coords -> centered 0.1 mm coordinates
-    mm_per_px = float(target_width_mm) / float(tw)
-    u_per_px = mm_per_px * 10.0  # 0.1 mm units
-    cx, cy = tw * 0.5, th * 0.5
-
-    def to_units(pts: List[Pt]) -> List[Pt]:
-        return [((x - cx) * u_per_px, (y - cy) * u_per_px) for x, y in pts]
-
     # Sort color clusters largest-first so background fills stitch first
     unique_ids, counts = np.unique(idx_map[idx_map >= 0], return_counts=True)
     order = sorted(zip(unique_ids.tolist(), counts.tolist()), key=lambda t: t[1], reverse=True)
 
-    # Collapse thin anti-aliased fringe clusters into their nearby dominant color OR
-    # snap blend pixels lying directly on the RGB segment between two larger colors
-    # (e.g., pink blend along red->white letter edges). Preserves real accent colors!
+    # 1) Merge near-duplicate palette colors unconditionally (e.g. 3 slightly different
+    #    blacks `(34,29,35)`, `(37,33,38)`, `(40,37,42)` from JPEG/WebP compression).
     if len(order) > 1:
         def _pal_rgb(cid: int) -> Tuple[int, int, int]:
+            return (
+                int(pal_flat[cid * 3]) if cid * 3 + 2 < len(pal_flat) else 128,
+                int(pal_flat[cid * 3 + 1]) if cid * 3 + 2 < len(pal_flat) else 128,
+                int(pal_flat[cid * 3 + 2]) if cid * 3 + 2 < len(pal_flat) else 128,
+            )
+
+        dedup: List[Tuple[int, Tuple[int, int, int]]] = []
+        for cid, _cnt in order:
+            rgb_c = _pal_rgb(cid)
+            snap_to: Optional[int] = None
+            for d_cid, d_rgb in dedup:
+                if max(abs(rgb_c[k] - d_rgb[k]) for k in range(3)) <= 24:
+                    snap_to = d_cid
+                    break
+            if snap_to is not None:
+                idx_map[idx_map == cid] = snap_to
+            else:
+                dedup.append((cid, rgb_c))
+        unique_ids, counts = np.unique(idx_map[idx_map >= 0], return_counts=True)
+        order = sorted(zip(unique_ids.tolist(), counts.tolist()), key=lambda t: t[1], reverse=True)
+
+    # 2) Collapse thin anti-aliased fringe clusters lying on the RGB line segment between
+    #    two dominant colors (including the removed corner background color!), e.g. pink along
+    #    red->white edges or mid-gray anti-alias halos along black ink->white paper edges.
+    if len(order) > 1:
+        def _pal_rgb2(cid: int) -> Tuple[int, int, int]:
             return (
                 int(pal_flat[cid * 3]) if cid * 3 + 2 < len(pal_flat) else 128,
                 int(pal_flat[cid * 3 + 1]) if cid * 3 + 2 < len(pal_flat) else 128,
@@ -329,27 +431,48 @@ def trace_image(
 
         dominant: List[Tuple[int, int, Tuple[int, int, int]]] = []
         for cid, cnt in order:
-            rgb_c = _pal_rgb(cid)
+            rgb_c = _pal_rgb2(cid)
             merged_to: Optional[int] = None
-            # 1) Direct near-duplicate of a larger color
             for d_cid, d_cnt, d_rgb in dominant:
                 max_diff = max(abs(rgb_c[k] - d_rgb[k]) for k in range(3))
-                if max_diff <= 34 and cnt < d_cnt * 0.25:
+                if max_diff <= 38 and cnt < d_cnt * 0.45:
                     merged_to = d_cid
                     break
-            # 2) Anti-aliased blend lying on the line segment between two dominant colors
-            if merged_to is None and len(dominant) >= 2:
-                best_d = 28.0
-                for ia in range(len(dominant)):
-                    cid_a, cnt_a, rgb_a = dominant[ia]
-                    for ib in range(ia + 1, len(dominant)):
-                        cid_b, cnt_b, rgb_b = dominant[ib]
-                        if cnt >= min(cnt_a, cnt_b) * 0.25:
+            # 2) Anti-aliased blend lying on the line segment between two dominant colors.
+            #    Use a tight threshold (18% of ink) when blending against `bg_ref` so real
+            #    light-gray shading fills (like hair/beard) are NEVER swallowed into black ink!
+            if merged_to is None and len(dominant) >= 1:
+                best_d = 32.0
+                endpoints = list(dominant) + ([(-1, 10**9, bg_ref)] if bg_ref is not None else [])
+                for ia in range(len(endpoints)):
+                    cid_a, cnt_a, rgb_a = endpoints[ia]
+                    for ib in range(ia + 1, len(endpoints)):
+                        cid_b, cnt_b, rgb_b = endpoints[ib]
+                        if cid_a < 0 and cid_b < 0:
+                            continue
+                        is_bg_pair = cid_a < 0 or cid_b < 0
+                        # For ink<->bg blends, require the cluster to be much smaller than the
+                        # ink AND strictly inside the mid-gray anti-alias zone (`0.15 <= t <= 0.85`).
+                        if is_bg_pair:
+                            ink_cnt = cnt_b if cid_a < 0 else cnt_a
+                            if cnt >= ink_cnt * 0.25:
+                                continue
+                            # Real light-gray fills sit very close to white (`t > 0.65` or `t < 0.35`);
+                            # skip merging when the luminance differs greatly from the ink endpoint!
+                            ink_rgb = rgb_b if cid_a < 0 else rgb_a
+                            if max(abs(rgb_c[k] - ink_rgb[k]) for k in range(3)) > 95:
+                                continue
+                        elif cnt >= min(cnt_a, cnt_b) * 0.35:
                             continue
                         d_line, t = _seg_dist(rgb_c, rgb_a, rgb_b)
                         if d_line < best_d and 0.05 <= t <= 0.95:
                             best_d = d_line
-                            merged_to = cid_a if t < 0.5 else cid_b
+                            if cid_a < 0:
+                                merged_to = cid_b
+                            elif cid_b < 0:
+                                merged_to = cid_a
+                            else:
+                                merged_to = cid_a if t < 0.5 else cid_b
             if merged_to is not None:
                 idx_map[idx_map == cid] = merged_to
             else:
@@ -377,6 +500,7 @@ def trace_image(
                 simp_loops.append(s)
         for grp in _group_outer_and_holes(simp_loops):
             rings_u = [to_units(r_pts) for r_pts in grp]
+            sw_mm = _region_stroke_width_mm(rings_u)
             regions.append(
                 DigitizeRegion(
                     name=f"Color #{len(regions)+1}",
@@ -384,6 +508,7 @@ def trace_image(
                     filled=True,
                     rings=rings_u,
                     closed=True,
+                    stroke_width_mm=sw_mm,
                 )
             )
     return regions

@@ -12,6 +12,8 @@ from .hoops import DEFAULT_HOOP_ID
 STITCH_TYPES: List[Tuple[str, str]] = [
     ("tatami", "Tatami Fill"),
     ("satin_fill", "Satin Fill"),
+    ("centerline_bean", "Centerline Bean (Fine Lines)"),
+    ("centerline", "Centerline Run (Fine Lines)"),
     ("satin", "Satin Border"),
     ("bean", "Triple Bean"),
     ("running", "Running Stitch"),

@@ -1153,6 +1153,11 @@ pub fn try_generate_medial_satin_fill(
     if try_direct_ring_satin(pat, rings, params) {
         return true;
     }
+    // Complex multi-hole silhouettes (like inked portraits or tangled line art) belong in
+    // Tatami or Centerline—not giant single satin columns that shoot rays across corners!
+    if rings.len() > 2 {
+        return false;
+    }
 
     let Some(mut grid) = rasterize(rings) else {
         return false;
@@ -1254,4 +1259,111 @@ pub fn try_generate_medial_satin_fill(
     }
 
     emitted_any
+}
+
+/// Generates a crisp **centerline Running or Triple-Bean stitch** straight down the
+/// skeleton of a thin ink line or small letterform (e.g., beard hatching, facial lines,
+/// eyebrows, small serif text < 5 mm tall) — zero tatami bulk, zero double-wide outlines!
+pub fn generate_centerline_stroke(
+    pat: &mut Pattern,
+    rings: &[Vec<Point>],
+    params: &StitchParams,
+    triple_bean: bool,
+) -> bool {
+    let Some(mut grid) = rasterize(rings) else {
+        return false;
+    };
+    let dt = distance_transform(&grid);
+    zhang_suen_thin(&mut grid);
+    prune_skeleton_corners(&mut grid);
+    let mut branches = merge_open_branches(
+        trace_skeleton_branches(&grid, &dt),
+        grid.cell * 1.6,
+    );
+    if branches.is_empty() {
+        return false;
+    }
+
+    // Chain branches greedily nearest-endpoint-first for minimal travel & trims.
+    let mut ordered: Vec<(Vec<Point>, bool)> = Vec::with_capacity(branches.len());
+    let first = branches.remove(0);
+    let mut cur_end = *first.pts.last().unwrap_or(&first.pts[0]);
+    ordered.push((first.pts, first.closed));
+    while !branches.is_empty() {
+        let (bi, rev) = (0..branches.len())
+            .flat_map(|i| {
+                let s = branches[i].pts[0];
+                let e = *branches[i].pts.last().unwrap_or(&s);
+                [(i, false, dist(cur_end, s)), (i, true, dist(cur_end, e))]
+            })
+            .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, r, _)| (i, r))
+            .unwrap();
+        let mut br = branches.remove(bi);
+        if rev {
+            br.pts.reverse();
+        }
+        cur_end = *br.pts.last().unwrap_or(&br.pts[0]);
+        ordered.push((br.pts, br.closed));
+    }
+
+    // Short stitch length (~0.75–1.05 mm) keeps small 4–6 mm letters and tight curves crisp!
+    let step = (params.stitch_len * 0.32).clamp(6.5, 11.0);
+    let mut last_pt: Option<Point> = None;
+    let mut emitted = false;
+
+    for (raw_pts, closed) in ordered {
+        // Gentle 1-pass smoothing preserves sharp corners on small serif/sans letters.
+        let smooth = smooth_polyline(&raw_pts, closed, 1);
+        let rs = resample_even(&smooth, closed, step);
+        if rs.len() < 2 {
+            continue;
+        }
+        let start = rs[0];
+        let need_jump = match last_pt {
+            None => true,
+            Some(lp) => dist(lp, start) > 14.0, // > 1.4 mm jump -> trim & jump
+        };
+        if need_jump {
+            if let Some(lp) = last_pt {
+                push_pt(pat, lp, StitchCmd::Trim);
+            }
+            push_pt(pat, start, StitchCmd::Jump);
+            push_pt(pat, start, StitchCmd::Stitch);
+        } else {
+            // Very close connected stroke (same letter/hatch): sew straight over with no trim!
+            push_pt(pat, start, StitchCmd::Stitch);
+        }
+
+        if triple_bean {
+            for i in 1..rs.len() {
+                let a = rs[i - 1];
+                let b = rs[i];
+                push_pt(pat, b, StitchCmd::Stitch);
+                push_pt(pat, a, StitchCmd::Stitch);
+                push_pt(pat, b, StitchCmd::Stitch);
+            }
+            if closed {
+                let a = rs[rs.len() - 1];
+                let b = rs[0];
+                push_pt(pat, b, StitchCmd::Stitch);
+                push_pt(pat, a, StitchCmd::Stitch);
+                push_pt(pat, b, StitchCmd::Stitch);
+            }
+        } else {
+            for &p in &rs[1..] {
+                push_pt(pat, p, StitchCmd::Stitch);
+            }
+            if closed {
+                push_pt(pat, rs[0], StitchCmd::Stitch);
+            }
+        }
+        last_pt = Some(if closed { rs[0] } else { rs[rs.len() - 1] });
+        emitted = true;
+    }
+
+    if let Some(lp) = last_pt {
+        push_pt(pat, lp, StitchCmd::Trim);
+    }
+    emitted
 }

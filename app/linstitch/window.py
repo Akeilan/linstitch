@@ -526,6 +526,8 @@ class LinStitchWindow(Gtk.Window):
                 short = {
                     "tatami": "Tatami",
                     "satin_fill": "Satin Fill",
+                    "centerline_bean": "Line Bean",
+                    "centerline": "Line Run",
                     "satin": "Satin",
                     "bean": "Bean",
                     "running": "Run",
@@ -589,6 +591,7 @@ class LinStitchWindow(Gtk.Window):
         spm = float(self.sim_spm.get_value()) if hasattr(self, "sim_spm") else 650.0
         tot_st = tot_j = tot_tr = tot_blk = 0
         tot_sec = 0.0
+        last_rgb = None
         min_x = min_y = 10**9
         max_x = max_y = -(10**9)
         for l in self.layers:
@@ -598,13 +601,21 @@ class LinStitchWindow(Gtk.Window):
             tot_st += s.stitch_count
             tot_j += s.jump_count
             tot_tr += s.trim_count
-            tot_blk += s.color_blocks
-            tot_sec += s.est_seconds
             if s.stitch_count > 0:
+                threads = l.pattern.threads()
+                if s.color_blocks <= 1 and threads:
+                    rgb = (threads[0].r, threads[0].g, threads[0].b)
+                    if rgb != last_rgb:
+                        tot_blk += 1
+                        last_rgb = rgb
+                else:
+                    tot_blk += s.color_blocks
+                    last_rgb = None
                 min_x = min(min_x, s.min_x)
                 min_y = min(min_y, s.min_y)
                 max_x = max(max_x, s.max_x)
                 max_y = max(max_y, s.max_y)
+            tot_sec += s.est_seconds
         if tot_st == 0:
             self.stats_lbl.set_text("No visible stitches")
             self.fit_lbl.set_text("")
@@ -937,7 +948,7 @@ class LinStitchWindow(Gtk.Window):
                 if group_root is None:
                     group_root = item
                 item.set_active(key == cur_type)
-                if key in ("tatami", "satin_fill", "applique") and not is_closed:
+                if key in ("tatami", "satin_fill", "centerline", "centerline_bean", "applique") and not is_closed:
                     item.set_sensitive(False)
                 else:
                     item.connect(

@@ -2,6 +2,7 @@ use linstitch_core::digitize::{
     basting_box, generate_applique, generate_bean, generate_running, generate_satin,
     generate_satin_fill, generate_tatami, Point, StitchParams,
 };
+use linstitch_core::satin_col::generate_centerline_stroke;
 use linstitch_core::pattern::{Pattern, StitchCmd, Thread};
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Point> {
@@ -284,4 +285,21 @@ fn tatami_balances_short_end_stitches() {
     }
     assert_eq!(short_hits, 0, "found {} short (< 1.0 mm) tatami stitches!", short_hits);
     assert!(max_seg <= 36.5, "expected max balanced tatami stitch <= 3.65 mm, got {:.2} mm", max_seg / 10.0);
+}
+
+#[test]
+fn centerline_traces_thin_stroke_cleanly() {
+    let thin_bar = rect(-100.0, -5.0, 100.0, 5.0); // 20 mm x 1.0 mm hairline
+    let mut run = Pattern::new("cl_run");
+    let ok = generate_centerline_stroke(&mut run, &[thin_bar.clone()], &StitchParams::default(), false);
+    assert!(ok);
+    let sr = run.stats(650.0);
+    assert_eq!(sr.trim_count, 1, "expected 1 continuous centerline stroke, got {}", sr.trim_count);
+    // Must stay near y=0 (centerline, not tracing both edges of the 1 mm box!).
+    let max_y = run.stitches.iter().filter(|s| s.command() == StitchCmd::Stitch).map(|s| s.y.abs()).max().unwrap_or(0);
+    assert!(max_y <= 3, "expected centerline near y=0, got max |y|={}", max_y);
+
+    let mut bean = Pattern::new("cl_bean");
+    assert!(generate_centerline_stroke(&mut bean, &[thin_bar], &StitchParams::default(), true));
+    assert!(bean.stats(650.0).stitch_count > sr.stitch_count * 2, "expected triple-bean to triple passes");
 }
