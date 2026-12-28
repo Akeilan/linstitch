@@ -993,5 +993,14 @@ def parse_svg(path: str, target_width_mm: float = 80.0) -> List[DigitizeRegion]:
     out: List[DigitizeRegion] = []
     for r in raw_regions:
         rings = [[((p[0] - cx) * scale, (p[1] - cy) * scale) for p in ring] for ring in r.rings]
-        out.append(DigitizeRegion(name=r.name, rgb=r.rgb, filled=r.filled, rings=rings, closed=r.closed))
+        out.append(
+            DigitizeRegion(
+                name=r.name,
+                rgb=r.rgb,
+                filled=r.filled,
+                rings=rings,
+                closed=r.closed,
+                stroke_width_mm=_region_stroke_width_mm(rings) if r.filled else 0.0,
+            )
+        )
     return out

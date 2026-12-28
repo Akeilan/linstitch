@@ -337,15 +337,17 @@ def regions_to_layers(
     # (no Swiss-cheese holes under stars/wreaths/text!) and stitch it FIRST underneath.
     base_idx: Optional[int] = None
     if solid_base and len(regions) >= 2:
-        filled_cands = [
-            (i, _poly_area_abs(r.rings[0]))
-            for i, r in enumerate(regions)
-            if r.filled and r.rings and len(r.rings) > 1
-        ]
+        filled_cands = []
+        for i, r in enumerate(regions):
+            if r.filled and r.rings and len(r.rings) > 1:
+                outer_a = _poly_area_abs(r.rings[0])
+                holes_a = sum(_poly_area_abs(h) for h in r.rings[1:])
+                net_a = outer_a - holes_a
+                # Ignore thin hollow frames/borders (e.g., white patch borders) where net < 50% of outer!
+                if outer_a >= 12000.0 and net_a >= 0.50 * outer_a:
+                    filled_cands.append((i, outer_a))
         if filled_cands:
-            best_i, best_a = max(filled_cands, key=lambda t: t[1])
-            if best_a >= 12000.0:  # >= 120 mm^2 real background patch/oval
-                base_idx = best_i
+            base_idx = max(filled_cands, key=lambda t: t[1])[0]
 
     ordered = list(enumerate(regions))
     if base_idx is not None:
