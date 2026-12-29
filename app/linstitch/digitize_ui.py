@@ -273,10 +273,17 @@ def build_pattern_from_source(
     return pat
 
 
-def rebuild_layer_pattern(layer: DesignLayer, stitch_type: str, add_outline: Optional[bool] = None) -> None:
-    """Switches a digitized layer's stitch type losslessly while preserving thread color & transform."""
+def rebuild_layer_pattern(
+    layer: DesignLayer,
+    stitch_type: Optional[str] = None,
+    add_outline: Optional[bool] = None,
+    params_override: Optional[dict] = None,
+) -> None:
+    """Rebuilds a digitized layer losslessly while preserving thread color & transform."""
     if not layer.source:
         raise ValueError("This layer has no editable vector source.")
+    if stitch_type is None:
+        stitch_type = str(layer.source.get("stitch_type", "tatami"))
     rings = layer.source.get("rings", [])
     if stitch_type in ("tatami", "satin_fill", "centerline", "centerline_bean", "applique") and not (
         bool(layer.source.get("closed", True)) and any(len(r) >= 3 for r in rings)
@@ -288,6 +295,10 @@ def rebuild_layer_pattern(layer: DesignLayer, stitch_type: str, add_outline: Opt
     layer.source["stitch_type"] = stitch_type
     if add_outline is not None:
         layer.source["add_outline"] = bool(add_outline)
+    if params_override:
+        p = dict(layer.source.get("params") or {})
+        p.update(params_override)
+        layer.source["params"] = p
     new_pat = build_pattern_from_source(layer.name, primary, layer.source)
     if new_pat.stats().stitch_count == 0:
         raise ValueError(f"Could not generate {stitch_type} stitches for this shape.")

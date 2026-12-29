@@ -283,6 +283,17 @@ class LinStitchWindow(Gtk.Window):
             lbtn_row.pack_start(b, True, True, 0)
         left.pack_start(lbtn_row, False, False, 0)
 
+        lorder_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        b_up = Gtk.Button(label="▲ Sew Earlier")
+        b_up.set_tooltip_text("Move selected object up in stitch order")
+        b_up.connect("clicked", lambda *_: self._move_layer(-1))
+        b_dn = Gtk.Button(label="▼ Sew Later")
+        b_dn.set_tooltip_text("Move selected object down in stitch order")
+        b_dn.connect("clicked", lambda *_: self._move_layer(1))
+        lorder_row.pack_start(b_up, True, True, 0)
+        lorder_row.pack_start(b_dn, True, True, 0)
+        left.pack_start(lorder_row, False, False, 0)
+
         lbl_col = Gtk.Label(label="THREAD PALETTE", xalign=0)
         lbl_col.get_style_context().add_class("section-title")
         lbl_col.set_margin_top(6)
@@ -360,12 +371,16 @@ class LinStitchWindow(Gtk.Window):
         self.sim_spm.connect("value-changed", lambda *_: (self._refresh_inspector(), self._refresh_sim_bounds()))
         sim.pack_start(self.sim_spm, False, False, 0)
 
-        # Right sidebar: Properties, Transform, Recalc, Stats
+        # Right sidebar (scrollable): Transform, Object Stitch/Shape, Optimize, Stats
+        sc_right = Gtk.ScrolledWindow()
+        sc_right.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sc_right.set_size_request(280, -1)
+        mid.pack_start(sc_right, False, False, 0)
+
         right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-        right.set_size_request(265, -1)
         right.set_border_width(8)
         right.get_style_context().add_class("panel-box")
-        mid.pack_start(right, False, False, 0)
+        sc_right.add(right)
 
         # Transform Card
         t_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -414,6 +429,18 @@ class LinStitchWindow(Gtk.Window):
         b_scale.connect("clicked", lambda *_: self._apply_resize())
         t_card.pack_start(b_scale, False, False, 0)
 
+        pct_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        pct_row.pack_start(Gtk.Label(label="Scale %:", xalign=0), False, False, 0)
+        self.spin_pct = Gtk.SpinButton.new_with_range(10.0, 500.0, 1.0)
+        self.spin_pct.set_digits(1)
+        self.spin_pct.set_value(100.0)
+        self.spin_pct.set_tooltip_text("Scale selected object by percentage (e.g. 98% trims slightly)")
+        pct_row.pack_start(self.spin_pct, True, True, 0)
+        b_pct = Gtk.Button(label="Apply")
+        b_pct.connect("clicked", lambda *_: self._apply_scale_pct())
+        pct_row.pack_start(b_pct, False, False, 0)
+        t_card.pack_start(pct_row, False, False, 0)
+
         rot_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
         for txt, cb in (
             ("↺90°", lambda: self._rotate(-90)),
@@ -429,6 +456,86 @@ class LinStitchWindow(Gtk.Window):
         b_ctr = Gtk.Button(label="Center in Hoop")
         b_ctr.connect("clicked", lambda *_: self._center_selected())
         t_card.pack_start(b_ctr, False, False, 0)
+
+        # Object Stitch & Shape Card (editable vector layers)
+        self.obj_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+        self.obj_card.get_style_context().add_class("card")
+        right.pack_start(self.obj_card, False, False, 0)
+        o2_hdr = Gtk.Label(label="OBJECT STITCH & SHAPE", xalign=0)
+        o2_hdr.get_style_context().add_class("section-title")
+        self.obj_card.pack_start(o2_hdr, False, False, 0)
+
+        self.obj_hint_lbl = Gtk.Label(label="Select a digitized object to edit", xalign=0)
+        self.obj_hint_lbl.set_line_wrap(True)
+        self.obj_card.pack_start(self.obj_hint_lbl, False, False, 0)
+
+        og = Gtk.Grid(column_spacing=6, row_spacing=4)
+        self.obj_card.pack_start(og, False, False, 0)
+        self.obj_type_combo = Gtk.ComboBoxText()
+        for key, label in STITCH_TYPES:
+            self.obj_type_combo.append(key, label)
+        og.attach(Gtk.Label(label="Type:", xalign=0), 0, 0, 1, 1)
+        og.attach(self.obj_type_combo, 1, 0, 1, 1)
+
+        self.obj_spin_row = Gtk.SpinButton.new_with_range(0.25, 2.0, 0.02)
+        self.obj_spin_row.set_digits(2)
+        self.obj_spin_row.set_value(0.36)
+        self.obj_spin_row.set_tooltip_text("Row spacing (tatami) or rung spacing (satin)")
+        og.attach(Gtk.Label(label="Spacing (mm):", xalign=0), 0, 1, 1, 1)
+        og.attach(self.obj_spin_row, 1, 1, 1, 1)
+
+        self.obj_spin_len = Gtk.SpinButton.new_with_range(1.0, 6.0, 0.1)
+        self.obj_spin_len.set_digits(1)
+        self.obj_spin_len.set_value(3.5)
+        og.attach(Gtk.Label(label="Stitch len (mm):", xalign=0), 0, 2, 1, 1)
+        og.attach(self.obj_spin_len, 1, 2, 1, 1)
+
+        self.obj_spin_ang = Gtk.SpinButton.new_with_range(0.0, 180.0, 5.0)
+        self.obj_spin_ang.set_digits(0)
+        self.obj_spin_ang.set_value(45.0)
+        og.attach(Gtk.Label(label="Angle (°):", xalign=0), 0, 3, 1, 1)
+        og.attach(self.obj_spin_ang, 1, 3, 1, 1)
+
+        self.obj_spin_pull = Gtk.SpinButton.new_with_range(0.0, 1.0, 0.05)
+        self.obj_spin_pull.set_digits(2)
+        self.obj_spin_pull.set_value(0.20)
+        og.attach(Gtk.Label(label="Pull comp (mm):", xalign=0), 0, 4, 1, 1)
+        og.attach(self.obj_spin_pull, 1, 4, 1, 1)
+
+        self.obj_spin_sw = Gtk.SpinButton.new_with_range(0.6, 8.0, 0.2)
+        self.obj_spin_sw.set_digits(1)
+        self.obj_spin_sw.set_value(2.0)
+        og.attach(Gtk.Label(label="Satin width (mm):", xalign=0), 0, 5, 1, 1)
+        og.attach(self.obj_spin_sw, 1, 5, 1, 1)
+
+        self.obj_chk_underlay = Gtk.CheckButton(label="Underlay")
+        self.obj_chk_locks = Gtk.CheckButton(label="Lock stitches")
+        chk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        chk_row.pack_start(self.obj_chk_underlay, True, True, 0)
+        chk_row.pack_start(self.obj_chk_locks, True, True, 0)
+        self.obj_card.pack_start(chk_row, False, False, 0)
+
+        self.obj_chk_outline = Gtk.CheckButton(label="Satin outline around fill")
+        self.obj_card.pack_start(self.obj_chk_outline, False, False, 0)
+
+        self.obj_btn_apply = Gtk.Button(label="Apply Stitch Settings")
+        self.obj_btn_apply.connect("clicked", lambda *_: self._apply_obj_settings())
+        self.obj_card.pack_start(self.obj_btn_apply, False, False, 0)
+
+        self.obj_card.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 2)
+        off_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        off_row.pack_start(Gtk.Label(label="Offset (mm):", xalign=0), False, False, 0)
+        self.obj_spin_offset = Gtk.SpinButton.new_with_range(-5.0, 5.0, 0.1)
+        self.obj_spin_offset.set_digits(2)
+        self.obj_spin_offset.set_value(0.0)
+        self.obj_spin_offset.set_tooltip_text(
+            "Negative shrinks all edges inward (e.g. -0.7 mm tucks a fill under a border); positive expands outward"
+        )
+        off_row.pack_start(self.obj_spin_offset, True, True, 0)
+        self.obj_btn_offset = Gtk.Button(label="Apply")
+        self.obj_btn_offset.connect("clicked", lambda *_: self._apply_obj_offset())
+        off_row.pack_start(self.obj_btn_offset, False, False, 0)
+        self.obj_card.pack_start(off_row, False, False, 0)
 
         # Optimize Card
         o_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
@@ -585,6 +692,38 @@ class LinStitchWindow(Gtk.Window):
             st = cur.pattern.stats()
             self.spin_w.set_value(max(1.0, st.width_mm))
             self.spin_h.set_value(max(1.0, st.height_mm))
+            has_src = bool(cur.source)
+            for w in (
+                self.obj_type_combo, self.obj_spin_row, self.obj_spin_len,
+                self.obj_spin_ang, self.obj_spin_pull, self.obj_spin_sw,
+                self.obj_chk_underlay, self.obj_chk_locks, self.obj_chk_outline,
+                self.obj_btn_apply, self.obj_spin_offset, self.obj_btn_offset,
+            ):
+                w.set_sensitive(has_src)
+            if has_src:
+                src = cur.source
+                p = src.get("params") or {}
+                self.obj_hint_lbl.set_text(f"Editing: {cur.name}")
+                self.obj_type_combo.set_active_id(str(src.get("stitch_type", "tatami")))
+                self.obj_spin_row.set_value(float(p.get("row_spacing", 3.6)) / 10.0)
+                self.obj_spin_len.set_value(float(p.get("stitch_len", 35.0)) / 10.0)
+                self.obj_spin_ang.set_value(float(p.get("angle_deg", 0.0)))
+                self.obj_spin_pull.set_value(float(p.get("pull_comp", 2.0)) / 10.0)
+                self.obj_spin_sw.set_value(float(p.get("satin_width", 20.0)) / 10.0)
+                self.obj_chk_underlay.set_active(bool(p.get("underlay", True)))
+                self.obj_chk_locks.set_active(bool(p.get("lock_stitches", True)))
+                self.obj_chk_outline.set_active(bool(src.get("add_outline", False)))
+            else:
+                self.obj_hint_lbl.set_text("No vector source (imported stitch object)")
+        else:
+            for w in (
+                self.obj_type_combo, self.obj_spin_row, self.obj_spin_len,
+                self.obj_spin_ang, self.obj_spin_pull, self.obj_spin_sw,
+                self.obj_chk_underlay, self.obj_chk_locks, self.obj_chk_outline,
+                self.obj_btn_apply, self.obj_spin_offset, self.obj_btn_offset,
+            ):
+                w.set_sensitive(False)
+            self.obj_hint_lbl.set_text("Select a digitized object to edit")
         self._updating_ui = False
 
         # Total visible stats
@@ -764,20 +903,108 @@ class LinStitchWindow(Gtk.Window):
             return
         sx = self.spin_w.get_value() / st.width_mm
         sy = self.spin_h.get_value() / st.height_mm
+        self._do_scale_selected(sx, sy)
+
+    def _apply_scale_pct(self) -> None:
+        pct = self.spin_pct.get_value() / 100.0
+        if pct <= 0.05 or abs(pct - 1.0) < 1e-4:
+            return
+        self._do_scale_selected(pct, pct)
+        self.spin_pct.set_value(100.0)
+
+    def _do_scale_selected(self, sx: float, sy: float) -> None:
+        cur = self._current()
+        if not cur:
+            return
+        st = cur.pattern.stats()
         cx = (st.min_x + st.max_x) / 2.0
         cy = (st.min_y + st.max_y) / 2.0
         self._push_undo()
         recalc = self.chk_recalc.get_active()
-        min_u = int(round(self.spin_min.get_value() * 10.0))
-        max_u = int(round(self.spin_max.get_value() * 10.0))
-        cur.pattern.scale(sx, sy, recalc=recalc, min_len=min_u, max_len=max_u)
         cur.transform_source_scale(sx, sy, cx, cy)
+        if recalc and cur.source:
+            try:
+                rebuild_layer_pattern(cur)
+            except Exception:
+                min_u = int(round(self.spin_min.get_value() * 10.0))
+                max_u = int(round(self.spin_max.get_value() * 10.0))
+                cur.pattern.scale(sx, sy, recalc=True, min_len=min_u, max_len=max_u)
+        else:
+            min_u = int(round(self.spin_min.get_value() * 10.0))
+            max_u = int(round(self.spin_max.get_value() * 10.0))
+            cur.pattern.scale(sx, sy, recalc=recalc, min_len=min_u, max_len=max_u)
         self._refresh_all()
         new_st = cur.pattern.stats()
         self._status(
-            f"Resized to {new_st.width_mm:.1f}×{new_st.height_mm:.1f} mm "
+            f"Resized {cur.name} to {new_st.width_mm:.1f}×{new_st.height_mm:.1f} mm "
             f"({st.stitch_count:,} → {new_st.stitch_count:,} stitches)"
         )
+
+    def _apply_obj_settings(self) -> None:
+        cur = self._current()
+        if not cur or not cur.source:
+            return
+        old_st = cur.pattern.stats().stitch_count
+        st_type = self.obj_type_combo.get_active_id() or str(cur.source.get("stitch_type", "tatami"))
+        spacing_u = self.obj_spin_row.get_value() * 10.0
+        overrides = {
+            "row_spacing": spacing_u,
+            "satin_density": max(4.0, spacing_u) if st_type == "tatami" else spacing_u,
+            "stitch_len": self.obj_spin_len.get_value() * 10.0,
+            "angle_deg": self.obj_spin_ang.get_value(),
+            "pull_comp": self.obj_spin_pull.get_value() * 10.0,
+            "satin_width": self.obj_spin_sw.get_value() * 10.0,
+            "underlay": self.obj_chk_underlay.get_active(),
+            "lock_stitches": self.obj_chk_locks.get_active(),
+        }
+        self._push_undo()
+        try:
+            rebuild_layer_pattern(
+                cur,
+                stitch_type=st_type,
+                add_outline=self.obj_chk_outline.get_active(),
+                params_override=overrides,
+            )
+            self._refresh_all()
+            new_st = cur.pattern.stats().stitch_count
+            self._status(f"Updated {cur.name} ({old_st:,} → {new_st:,} stitches)")
+        except Exception as e:
+            self._undo_stack.pop()
+            self._error("Could not update object", str(e))
+
+    def _apply_obj_offset(self) -> None:
+        cur = self._current()
+        if not cur or not cur.source:
+            return
+        delta = self.obj_spin_offset.get_value()
+        if abs(delta) < 1e-4:
+            return
+        old_st = cur.pattern.stats()
+        self._push_undo()
+        try:
+            cur.offset_source_rings(delta)
+            rebuild_layer_pattern(cur)
+            self.obj_spin_offset.set_value(0.0)
+            self._refresh_all()
+            new_st = cur.pattern.stats()
+            self._status(
+                f"Offset {cur.name} by {delta:+.2f} mm → {new_st.width_mm:.1f}×{new_st.height_mm:.1f} mm "
+                f"({old_st.stitch_count:,} → {new_st.stitch_count:,} st)"
+            )
+        except Exception as e:
+            self._undo_stack.pop()
+            self._error("Could not offset shape", str(e))
+
+    def _move_layer(self, delta: int) -> None:
+        i = self.selected_idx
+        j = i + delta
+        if not (0 <= i < len(self.layers) and 0 <= j < len(self.layers)):
+            return
+        self._push_undo()
+        self.layers[i], self.layers[j] = self.layers[j], self.layers[i]
+        self.selected_idx = j
+        self._refresh_all()
+        self._status(f"Moved {self.layers[j].name} to position #{j + 1}")
 
     def _rotate(self, deg: float) -> None:
         cur = self._current()
@@ -972,6 +1199,16 @@ class LinStitchWindow(Gtk.Window):
             note = Gtk.MenuItem(label="No vector source (imported / stitched object)")
             note.set_sensitive(False)
             menu.append(note)
+
+        menu.append(Gtk.SeparatorMenuItem())
+        up_item = Gtk.MenuItem(label="Move Up (Sew Earlier)")
+        up_item.set_sensitive(idx > 0)
+        up_item.connect("activate", lambda *_, i=idx: (setattr(self, "selected_idx", i), self._move_layer(-1)))
+        menu.append(up_item)
+        dn_item = Gtk.MenuItem(label="Move Down (Sew Later)")
+        dn_item.set_sensitive(idx < len(self.layers) - 1)
+        dn_item.connect("activate", lambda *_, i=idx: (setattr(self, "selected_idx", i), self._move_layer(1)))
+        menu.append(dn_item)
 
         menu.append(Gtk.SeparatorMenuItem())
         dup_item = Gtk.MenuItem(label="Duplicate Object")
